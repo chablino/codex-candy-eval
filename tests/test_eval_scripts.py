@@ -1,8 +1,11 @@
 import io
+import json
 import os
 import subprocess
+import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -14,6 +17,51 @@ import codex_tps_eval
 
 
 class CodexCandyTests(unittest.TestCase):
+    def test_success_keeps_session_and_returns_usage_and_thread_id(self):
+        usage = {"input_tokens": 10, "output_tokens": 20, "reasoning_output_tokens": 5}
+        events = [
+            {"type": "thread.started", "thread_id": "test-thread"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "21"}},
+            {"type": "turn.completed", "usage": usage},
+        ]
+        with mock.patch.object(
+            codex_candy_eval, "resolve_codex_executable", return_value="codex"
+        ), mock.patch.object(
+            codex_candy_eval.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                [], 0, "\n".join(json.dumps(event) for event in events), ""
+            ),
+        ) as run:
+            result = codex_candy_eval.run_codex("gpt-6.1-sol", "ultra")
+
+        self.assertEqual(result, ("21", usage, "test-thread"))
+        self.assertNotIn("--ephemeral", run.call_args.args[0])
+        self.assertIn("notify=[]", run.call_args.args[0])
+
+    def test_request_seconds_reads_selected_runtime_and_supported_rollout_names(self):
+        events = [
+            {"type": "turn_context", "timestamp": "2026-11-30T00:00:00Z"},
+            {"type": "token_usage_record", "timestamp": "2026-11-30T00:00:01Z"},
+            {"type": "token_usage_record", "timestamp": "2026-11-30T00:00:02.500Z"},
+        ]
+        for suffix in ("", "_segment-id"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                sessions = Path(directory) / "sessions" / "2026" / "11" / "30"
+                sessions.mkdir(parents=True)
+                rollout = sessions / f"rollout-2026-11-30T00-00-00-test-thread{suffix}.jsonl"
+                rollout.write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
+                with mock.patch.dict(os.environ, {"CODEX_HOME": "/unused-parent-home"}):
+                    seconds = codex_candy_eval.request_seconds(
+                        "test-thread", environment={"CODEX_HOME": directory}
+                    )
+                self.assertEqual(seconds, 2.5)
+                with mock.patch.dict(os.environ, {"CODEX_HOME": directory}):
+                    self.assertEqual(codex_candy_eval.request_seconds("test-thread"), 2.5)
+                self.assertIsNone(codex_candy_eval.request_seconds(
+                    "missing-thread", environment={"CODEX_HOME": directory}
+                ))
+
     def test_parser_accepts_selector(self):
         args = codex_candy_eval.parse_args(
             ["--cc-switch-config", "anyrouter", "-m", "gpt-test", "-n", "2"]
@@ -121,14 +169,16 @@ class CodexCandyTests(unittest.TestCase):
 
         def fake_run_codex(model, effort, *, environment=None, redact=None):
             run_calls.append((model, effort, environment, redact))
-            return ("answer 21", 1, 2, 3)
+            return ("answer 21", {"input_tokens": 1, "output_tokens": 20}, "test-thread")
 
         output = io.StringIO()
         with mock.patch.object(
             cc_switch_config, "use_provider", side_effect=fake_use_provider
         ), mock.patch.object(
             codex_candy_eval, "run_codex", side_effect=fake_run_codex
-        ), mock.patch.object(codex_candy_eval, "setup_console", return_value=False), redirect_stdout(
+        ), mock.patch.object(
+            codex_candy_eval, "request_seconds", return_value=2.5
+        ) as timing, mock.patch.object(codex_candy_eval, "setup_console", return_value=False), redirect_stdout(
             output
         ):
             result = codex_candy_eval.main(
@@ -140,17 +190,24 @@ class CodexCandyTests(unittest.TestCase):
         self.assertEqual(len(run_calls), 2)
         self.assertTrue(all(call[2] is runtime.environment for call in run_calls))
         self.assertTrue(all(call[3] is runtime.redact for call in run_calls))
+        self.assertEqual(timing.call_args_list, [
+            mock.call("test-thread", environment=runtime.environment),
+            mock.call("test-thread", environment=runtime.environment),
+        ])
+        self.assertIn("Graded 2/2  correct=2  accuracy=100.0%", output.getvalue())
+        self.assertIn("8.0", output.getvalue())
 
     def test_no_selector_does_not_load_cc_switch_provider(self):
         with mock.patch.object(codex_candy_eval, "setup_console", return_value=False), mock.patch.object(
-            codex_candy_eval, "run_codex", return_value=("answer 21", 1, 2, 3)
+            codex_candy_eval, "run_codex", return_value=("answer 21", {"output_tokens": 2}, None)
         ), mock.patch.object(cc_switch_config, "load_provider") as load, redirect_stdout(
             io.StringIO()
-        ):
+        ) as output:
             result = codex_candy_eval.main(["-n", "1"])
 
         self.assertEqual(result, 0)
         load.assert_not_called()
+        self.assertIn("Graded 1/1  correct=1  accuracy=100.0%", output.getvalue())
 
     def test_configuration_error_stops_before_first_request(self):
         with mock.patch.object(
@@ -484,6 +541,22 @@ class CodexTpsTests(unittest.TestCase):
 
 
 class CodexJuiceTests(unittest.TestCase):
+    def test_efforts_cover_legacy_and_new_models(self):
+        base = ("low", "medium", "high", "xhigh")
+        cases = {
+            "gpt-5.5": base,
+            "custom-model": base,
+            "gpt-5.6-luna": (*base, "max"),
+            "gpt-5.6-sol": (*base, "max", "ultra"),
+            "gpt-6": (*base, "max", "ultra"),
+            "gpt-6.1-sol": (*base, "max", "ultra"),
+            "gpt-6.2-terra": (*base, "max", "ultra"),
+            "gpt-6.1-luna": (*base, "max"),
+        }
+        for model, expected in cases.items():
+            with self.subTest(model=model):
+                self.assertEqual(codex_juice_eval.model_efforts(model), expected)
+
     def test_parser_accepts_selector_and_model(self):
         args = codex_juice_eval.parse_args(
             ["--cc-switch-config", "anyrouter", "-m", "gpt-test"]
@@ -580,26 +653,24 @@ class CodexJuiceTests(unittest.TestCase):
             cc_switch_config, "use_provider", side_effect=fake_use_provider
         ), mock.patch.object(
             codex_juice_eval, "ask", side_effect=fake_ask
-        ), mock.patch.object(
-            codex_juice_eval, "MODEL_EFFORTS", {"gpt-test": ("low", "high")}
         ), redirect_stdout(io.StringIO()):
             result = codex_juice_eval.main(
-                ["--cc-switch-config", "anyrouter", "-m", "gpt-test"]
+                ["--cc-switch-config", "anyrouter", "-m", "gpt-6.1-sol"]
             )
 
         self.assertEqual(result, 0)
         self.assertEqual(context_calls, [("codex", "anyrouter", cc_switch_config.DEFAULT_DB_PATH)])
         self.assertEqual(
             [(call[0], call[1]) for call in ask_calls],
-            [("gpt-test", "low"), ("gpt-test", "high")],
+            [("gpt-6.1-sol", effort) for effort in ("low", "medium", "high", "xhigh", "max", "ultra")],
         )
         self.assertTrue(all(call[2] is runtime.environment for call in ask_calls))
         self.assertTrue(all(call[3] is runtime.redact for call in ask_calls))
 
     def test_no_selector_does_not_load_cc_switch_provider(self):
         with mock.patch.object(codex_juice_eval, "ask", return_value="1.25"), mock.patch.object(
-            codex_juice_eval, "MODEL_EFFORTS", {"gpt-test": ("low",)}
-        ), mock.patch.object(cc_switch_config, "load_provider") as load, redirect_stdout(
+            cc_switch_config, "load_provider"
+        ) as load, redirect_stdout(
             io.StringIO()
         ):
             result = codex_juice_eval.main(["-m", "gpt-test"])
