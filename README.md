@@ -415,6 +415,53 @@ Claude Code 修改 `.claude.json` 时使用的锁文件位于各窗口自己的�
 窗口之间、以及它们与直接运行的 Claude Code 之间，不再共用这把锁。几个窗口在同一瞬间写入
 时，后写入者可能覆盖先写入者刚做的改动，例如项目信任状态或统计字段。
 
+### 临时启动其他 Antigravity CLI（agy）配置
+
+CC Switch 支持在 Antigravity（`app_type=agy`）中添加第三方 Gemini 协议中转站或独立 API Key
+卡片。使用 `agy_tui.py` 可以在任意终端直接按名称或 ID 启动指定配置，无需点击 CC Switch
+卡片上的终端按钮，且不同 provider 与平时直接运行的 `agy` 共享会话历史：
+
+```bash
+python3 agy_tui.py --cc-switch-config gemini-relay
+```
+
+继续最近的会话，或在任意目录按会话 ID 恢复、临时覆盖模型与推理档位：
+
+```bash
+python3 agy_tui.py --cc-switch-config gemini-relay -- --continue
+python3 /path/to/codex-candy-eval/agy_tui.py \
+  --cc-switch-config gemini-relay -- \
+  --resume SESSION_ID --model "Gemini 3.8 Flash (High)"
+```
+
+查看当前 provider 凭证下可用的模型列表：
+
+```bash
+python3 agy_tui.py --cc-switch-config gemini-relay -- models
+```
+
+启动器只查找 `app_type=agy` 的 provider，从 `~/.cc-switch/cc-switch.db` 只读加载配置，
+不会修改数据库或全局 `~/.gemini/antigravity-cli/settings.json`。每次启动都会创建权限为
+`0700` 的独立临时 `--gemini_dir`：
+
+- 共享 `~/.gemini` 下的 `config/`（包含全局 `mcp_config.json`、插件目录与开关、skills、
+  hooks、workflows）、`antigravity/`、`commands/`、`GEMINI.md`、`AGENTS.md`，以及
+  `antigravity-cli/` 下的 `conversations/`、`brain/`、`conversation_summaries.db`、
+  `cache/`、`builtin/` 等均通过符号链接共用，因此跨 provider 可无缝 `--continue` /
+  `--resume`，会话中新建的状态在退出时也会自动收回共享目录。
+- 启动时读取实时 `~/.gemini/antigravity-cli/settings.json` 中的用户偏好（如 `agentMode`、
+  `permissions`、`statusLine`、`orchestrator` 等），过滤掉其中的连接字段（`modelProvider`、
+  `model`、`gcp`）后写入本窗口私有的 `settings.json`（`0600`）；会话内修改 `/config`
+  只作用于当前窗口，退出后丢弃，不会把 `modelProvider: "gemini"` 污染回全局设置文件。
+- 通过 `--settings` 注入会话级 `provider-settings.json`（`{"modelProvider": "gemini"}`），
+  并将卡片中的模型（按 `config.model.name`、`model`、`env.GEMINI_MODEL` 顺序解析）作为初始
+  `--model` 参数传入，既兼容显示名也兼容模型 ID，进入 TUI 后仍可用 `/model` 自由切换。
+- 支持配置了 `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`，自动归一为 `GEMINI_API_KEY`）的第三方
+  中转站卡片（带 `GOOGLE_GEMINI_BASE_URL` / `GEMINI_BASE_URL`）以及纯 API Key 卡片；未配置
+  自定义地址时会自动清除父进程环境中残留的 `GOOGLE_GEMINI_BASE_URL`、`GOOGLE_API_KEY` 等连接
+  变量。无 API Key 的官方 Google OAuth 登录卡不在本启动器支持范围内。启动器自身占用
+  `--gemini_dir` 与 `--settings`，转发参数中不可重复指定。
+
 ### 一键运行
 以下任选其一
 ```bash

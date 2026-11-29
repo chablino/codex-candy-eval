@@ -122,3 +122,27 @@ def codex_settings(
             raise ValueError("invalid MCP servers")
         result["mcp_servers"] = {**global_servers, **deepcopy(dict(servers))}
     return result
+
+
+AGY_CONNECTION_TOP = frozenset({"modelProvider", "model", "gcp"})
+AGY_CONNECTION_ENV = frozenset({
+    "GEMINI_API_KEY", "GOOGLE_API_KEY",
+    "GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL", "GEMINI_MODEL",
+    "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA",
+    "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "AGY_ADC_AUTH", "AGY_LLM_GATEWAY_PROXY_URL", "AGY_LLM_GATEWAY_MODELS",
+})
+
+
+def agy_connection_env(key: str) -> bool:
+    return key in AGY_CONNECTION_ENV
+
+
+def agy_shared_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: deepcopy(value)
+        for key, value in settings.items()
+        if key not in AGY_CONNECTION_TOP
+    }
+

@@ -45,6 +45,16 @@ _CLAUDE_HOME_PATCHES = (
         "CLAUDE_DEFAULT_GLOBAL_CONFIG",
         Path(_CLAUDE_HOME_DIRECTORY.name) / ".claude.json",
     ),
+    mock.patch.object(
+        cc_switch_config,
+        "AGY_DEFAULT_HOME",
+        Path(_CLAUDE_HOME_DIRECTORY.name) / ".gemini",
+    ),
+    mock.patch.object(
+        cc_switch_config,
+        "AGY_LIVE_SETTINGS_PATH",
+        Path(_CLAUDE_HOME_DIRECTORY.name) / ".gemini/antigravity-cli/settings.json",
+    ),
     mock.patch.dict(os.environ),
 )
 
@@ -1623,6 +1633,231 @@ class ClaudeProfileRuntimeApiTests(unittest.TestCase):
 
     def test_selector_context_is_public(self):
         self.assertTrue(hasattr(cc_switch_config, "use_claude_profile"))
+
+
+AGY_PROFILE_SETTINGS = {
+    "env": {
+        "GEMINI_API_KEY": "agy-profile-secret",
+        "GOOGLE_GEMINI_BASE_URL": "https://gemini-relay.example",
+    },
+    "config": {
+        "model": {
+            "name": "Gemini 3.8 Flash (High)",
+        }
+    },
+}
+
+
+class AgyProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.database = ProviderDatabase()
+        self.addCleanup(self.database.close)
+        self.database.create_schema()
+        self.root = self.database.path.parent
+        self.shared_home = self.root / ".gemini"
+        self.live_settings = self.shared_home / "antigravity-cli" / "settings.json"
+        for patcher in (
+            mock.patch.object(cc_switch_config, "AGY_DEFAULT_HOME", self.shared_home),
+            mock.patch.object(
+                cc_switch_config, "AGY_LIVE_SETTINGS_PATH", self.live_settings
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def insert_agy(self, settings=None, provider_id="agy-id", name="relay"):
+        self.database.insert(
+            provider_id, "agy", name, settings if settings is not None else AGY_PROFILE_SETTINGS
+        )
+
+    def test_load_provider_scopes_agy_separately_from_codex_and_claude(self):
+        self.database.insert("codex-id", "codex", "shared-name", CODEX_SETTINGS)
+        self.database.insert("claude-id", "claude", "shared-name", CLAUDE_SETTINGS)
+        self.insert_agy(name="shared-name")
+
+        selected = load_provider("agy", "shared-name", self.database.path)
+
+        self.assertEqual(selected.provider_id, "agy-id")
+        self.assertEqual(selected.app_type, "agy")
+
+    def test_relay_profile_materializes_private_files_and_cleans_up(self):
+        self.live_settings.parent.mkdir(parents=True)
+        self.live_settings.write_text(
+            json.dumps(
+                {
+                    "agentMode": "accept-edits",
+                    "permissions": {"allow": ["command(git status)"]},
+                    "model": "Wrong Live Model",
+                    "modelProvider": "gemini",
+                    "gcp": {"project": "wrong-gcp-project"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.shared_home / "config").mkdir(parents=True)
+        (self.shared_home / "config" / "mcp_config.json").write_text(
+            '{"mcpServers":{"demo":{"command":"echo"}}}', encoding="utf-8"
+        )
+        self.insert_agy()
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GOOGLE_API_KEY": "stale-google-key",
+                "GOOGLE_GEMINI_BASE_URL": "https://stale.example",
+                "GOOGLE_CLOUD_PROJECT": "stale-project",
+                "KEEP_ME": "kept",
+            },
+            clear=True,
+        ):
+            with cc_switch_config.use_agy_profile("relay", self.database.path) as runtime:
+                gemini_dir = runtime.gemini_dir
+                self.assertEqual(stat.S_IMODE(gemini_dir.stat().st_mode), 0o700)
+                user_path = gemini_dir / "antigravity-cli" / "settings.json"
+                self.assertEqual(stat.S_IMODE(user_path.stat().st_mode), 0o600)
+                self.assertEqual(
+                    stat.S_IMODE(runtime.settings_path.stat().st_mode), 0o600
+                )
+                self.assertEqual(
+                    json.loads(user_path.read_text("utf-8")),
+                    {
+                        "agentMode": "accept-edits",
+                        "permissions": {"allow": ["command(git status)"]},
+                    },
+                )
+                self.assertEqual(
+                    json.loads(runtime.settings_path.read_text("utf-8")),
+                    {"modelProvider": "gemini"},
+                )
+                self.assertEqual(runtime.default_model, "Gemini 3.8 Flash (High)")
+                self.assertEqual(
+                    runtime.environment["GEMINI_API_KEY"], "agy-profile-secret"
+                )
+                self.assertEqual(
+                    runtime.environment["GOOGLE_GEMINI_BASE_URL"],
+                    "https://gemini-relay.example",
+                )
+                self.assertNotIn("GOOGLE_API_KEY", runtime.environment)
+                self.assertNotIn("GOOGLE_CLOUD_PROJECT", runtime.environment)
+                self.assertEqual(runtime.environment["KEEP_ME"], "kept")
+                self.assertTrue((gemini_dir / "config").is_symlink())
+                (gemini_dir / "antigravity-cli" / "installation_id").write_text(
+                    "new-install-id", encoding="utf-8"
+                )
+
+        self.assertFalse(gemini_dir.exists())
+        self.assertEqual(
+            (self.shared_home / "antigravity-cli" / "installation_id").read_text(
+                encoding="utf-8"
+            ),
+            "new-install-id",
+        )
+        # Live shared settings file is untouched.
+        self.assertEqual(
+            json.loads(self.live_settings.read_text("utf-8"))["model"],
+            "Wrong Live Model",
+        )
+
+    def test_pure_api_key_profile_clears_inherited_base_url_and_maps_google_api_key(self):
+        self.insert_agy(
+            {
+                "env": {
+                    "GOOGLE_API_KEY": "google-fallback-secret",
+                    "GEMINI_MODEL": "gemini-3.8-flash-low",
+                    "AGY_CLI_HIDE_ACCOUNT_INFO": "1",
+                }
+            }
+        )
+
+        with mock.patch.dict(
+            os.environ,
+            {"GOOGLE_GEMINI_BASE_URL": "https://leftover-relay.example"},
+            clear=True,
+        ):
+            with cc_switch_config.use_agy_profile("relay", self.database.path) as runtime:
+                self.assertEqual(
+                    runtime.environment["GEMINI_API_KEY"], "google-fallback-secret"
+                )
+                self.assertNotIn("GOOGLE_API_KEY", runtime.environment)
+                self.assertNotIn("GOOGLE_GEMINI_BASE_URL", runtime.environment)
+                self.assertNotIn("GEMINI_MODEL", runtime.environment)
+                self.assertEqual(
+                    runtime.environment["AGY_CLI_HIDE_ACCOUNT_INFO"], "1"
+                )
+                self.assertEqual(runtime.default_model, "gemini-3.8-flash-low")
+
+    def test_live_settings_with_utf8_bom_is_accepted(self):
+        self.live_settings.parent.mkdir(parents=True)
+        self.live_settings.write_bytes(
+            '\ufeff{"agentMode":"plan","modelProvider":"gemini"}'.encode("utf-8")
+        )
+        self.insert_agy()
+
+        with cc_switch_config.use_agy_profile("relay", self.database.path) as runtime:
+            window_user = json.loads(
+                (runtime.gemini_dir / "antigravity-cli" / "settings.json").read_text(
+                    "utf-8"
+                )
+            )
+            self.assertEqual(window_user, {"agentMode": "plan"})
+
+    def test_official_or_conflicting_or_invalid_agy_profiles_are_rejected_without_leaking_secrets(self):
+        bad_cases = (
+            {},
+            {"config": {"model": {"name": "Gemini 3.8 Flash (Low)"}}},
+            {"env": {}},
+            {"env": {"GEMINI_API_KEY": "   "}},
+            {
+                "env": {
+                    "GEMINI_API_KEY": "secret-one",
+                    "GOOGLE_API_KEY": "secret-two",
+                }
+            },
+            {
+                "env": {
+                    "GEMINI_API_KEY": "secret-one",
+                    "GOOGLE_GEMINI_BASE_URL": "https://a.example",
+                    "GEMINI_BASE_URL": "https://b.example",
+                }
+            },
+            {
+                "env": {
+                    "GEMINI_API_KEY": "secret-one",
+                    "GOOGLE_GENAI_USE_VERTEXAI": "1",
+                }
+            },
+            {"env": "secret-not-an-object"},
+            {"env": {"GEMINI_API_KEY": "secret-one"}, "config": ["bad"]},
+            {
+                "env": {"GEMINI_API_KEY": "secret-one"},
+                "config": {"model": 123},
+            },
+        )
+        for index, settings in enumerate(bad_cases):
+            provider_id = f"bad-{index}"
+            self.insert_agy(settings=settings, provider_id=provider_id, name=provider_id)
+            with self.subTest(index=index):
+                with self.assertRaises(CcSwitchConfigError) as raised:
+                    with cc_switch_config.use_agy_profile(
+                        provider_id, self.database.path
+                    ):
+                        self.fail("invalid Agy profile must not launch")
+                message = str(raised.exception)
+                self.assertNotIn("secret-one", message)
+                self.assertNotIn("secret-two", message)
+                self.assertNotIn("secret-not-an-object", message)
+                self.assertIsNone(raised.exception.__context__)
+
+
+class AgyProfileRuntimeApiTests(unittest.TestCase):
+    def test_runtime_type_is_public(self):
+        self.assertTrue(hasattr(cc_switch_config, "AgyProfileRuntime"))
+
+    def test_materializer_is_public(self):
+        self.assertTrue(hasattr(cc_switch_config, "materialize_agy_profile"))
+
+    def test_selector_context_is_public(self):
+        self.assertTrue(hasattr(cc_switch_config, "use_agy_profile"))
 
 
 if __name__ == "__main__":

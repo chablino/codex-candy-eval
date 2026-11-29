@@ -19,10 +19,19 @@ from typing import Any, Literal
 import tomli_w
 
 from provider_settings import (
+    agy_connection_env,
+    agy_shared_settings,
     claude_connection_env,
     claude_provider_settings,
     claude_shared_settings,
     codex_settings,
+)
+from agy_overlay import (
+    CLI_SUBDIR_NAME as AGY_CLI_SUBDIR_NAME,
+    OVERLAY_PREFIX as AGY_OVERLAY_PREFIX,
+    AgyOverlayError,
+    link_agy_shared_entries,
+    reclaim_agy_overlay_entries,
 )
 from claude_overlay import (
     GLOBAL_CONFIG_NAME,
@@ -43,12 +52,14 @@ from claude_plugin_state import (
 )
 
 
-AppType = Literal["codex", "claude"]
+AppType = Literal["codex", "claude", "agy"]
 
 DEFAULT_DB_PATH = Path.home() / ".cc-switch" / "cc-switch.db"
 CLAUDE_LIVE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 CLAUDE_DEFAULT_HOME = Path.home() / ".claude"
 CLAUDE_DEFAULT_GLOBAL_CONFIG = Path.home() / ".claude.json"
+AGY_DEFAULT_HOME = Path.home() / ".gemini"
+AGY_LIVE_SETTINGS_PATH = AGY_DEFAULT_HOME / AGY_CLI_SUBDIR_NAME / "settings.json"
 REQUIRED_PROVIDER_COLUMNS = frozenset(
     {"id", "app_type", "name", "settings_config", "meta"}
 )
@@ -89,6 +100,16 @@ class ClaudeProfileRuntime:
     environment: Mapping[str, str] = field(repr=False)
     default_effort: str | None = None
     mcp_config_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class AgyProfileRuntime:
+    provider_id: str
+    provider_name: str
+    settings_path: Path
+    gemini_dir: Path
+    environment: Mapping[str, str] = field(repr=False)
+    default_model: str | None = None
 
 
 def _open_read_only(db_path: Path) -> sqlite3.Connection:
@@ -259,10 +280,20 @@ def _parse_settings(
                 f"Codex provider {provider_id!r} settings_config "
                 "requires auth as an object"
             )
-    elif "env" in settings and not isinstance(settings["env"], dict):
-        raise CcSwitchConfigError(
-            f"Claude provider {provider_id!r} settings_config env must be an object"
-        )
+    elif app_type == "claude":
+        if "env" in settings and not isinstance(settings["env"], dict):
+            raise CcSwitchConfigError(
+                f"Claude provider {provider_id!r} settings_config env must be an object"
+            )
+    elif app_type == "agy":
+        if "env" in settings and not isinstance(settings["env"], dict):
+            raise CcSwitchConfigError(
+                f"Agy provider {provider_id!r} settings_config env must be an object"
+            )
+        if "config" in settings and not isinstance(settings["config"], dict):
+            raise CcSwitchConfigError(
+                f"Agy provider {provider_id!r} settings_config config must be an object"
+            )
 
     return settings
 
@@ -291,7 +322,7 @@ def load_provider(
     db_path: str | Path = DEFAULT_DB_PATH,
 ) -> SelectedProvider:
     """Load one provider, preferring an exact ID over an exact display name."""
-    if app_type not in ("codex", "claude"):
+    if app_type not in ("codex", "claude", "agy"):
         raise CcSwitchConfigError(f"unsupported app type: {app_type!r}")
 
     resolved_path = _resolve_database_path(db_path)
@@ -907,6 +938,266 @@ def use_claude_profile(
         with materialize_claude_profile(
             provider, reset_plugin_state=reset_plugin_state
         ) as runtime:
+            yield runtime
+
+
+_AGY_PROFILE_ERROR = (
+    "Agy TUI launcher supports only CC Switch API-key profiles with "
+    "GEMINI_API_KEY or GOOGLE_API_KEY"
+)
+_AGY_UNSUPPORTED_AUTH_ENV = frozenset(
+    {
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_USE_GCA",
+        "AGY_ADC_AUTH",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+    }
+)
+
+
+def _parse_agy_settings(payload: str, label: str) -> dict[str, Any]:
+    if not payload.strip():
+        return {}
+    try:
+        settings = json.loads(payload, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        settings = None
+    if not isinstance(settings, dict):
+        raise CcSwitchConfigError(f"{label} must contain a JSON object")
+    return settings
+
+
+def apply_agy_live_config(provider: SelectedProvider) -> SelectedProvider:
+    """Attach live shared ~/.gemini/antigravity-cli/settings.json without routes."""
+    payload = ""
+    failed = False
+    try:
+        payload = AGY_LIVE_SETTINGS_PATH.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeError):
+        failed = True
+    if failed:
+        raise CcSwitchConfigError("failed to read Agy settings file")
+    live = _parse_agy_settings(payload, "Agy settings file")
+    shared = agy_shared_settings(live)
+    return replace(provider, shared_settings=shared)
+
+
+def _extract_agy_model(
+    settings: Mapping[str, Any], provider_environment: Mapping[str, str]
+) -> str | None:
+    config = settings.get("config")
+    config_model = ""
+    if config is not None:
+        if not isinstance(config, dict):
+            raise CcSwitchConfigError("selected Agy model configuration is invalid")
+        raw_config_model = config.get("model")
+        if isinstance(raw_config_model, dict):
+            name = raw_config_model.get("name")
+            if name is not None and (not isinstance(name, str) or "\0" in name):
+                raise CcSwitchConfigError(
+                    "selected Agy model configuration is invalid"
+                )
+            config_model = name.strip() if isinstance(name, str) else ""
+        elif isinstance(raw_config_model, str):
+            if "\0" in raw_config_model:
+                raise CcSwitchConfigError(
+                    "selected Agy model configuration is invalid"
+                )
+            config_model = raw_config_model.strip()
+        elif raw_config_model is not None:
+            raise CcSwitchConfigError("selected Agy model configuration is invalid")
+
+    raw_top_model = settings.get("model")
+    top_model = ""
+    if raw_top_model is not None:
+        if not isinstance(raw_top_model, str) or "\0" in raw_top_model:
+            raise CcSwitchConfigError("selected Agy model configuration is invalid")
+        top_model = raw_top_model.strip()
+
+    env_model = provider_environment.get("GEMINI_MODEL", "").strip()
+    return config_model or top_model or env_model or None
+
+
+def _agy_profile_parts(
+    provider: SelectedProvider,
+) -> tuple[dict[str, str], str | None]:
+    if provider.app_type != "agy":
+        raise CcSwitchConfigError(_AGY_PROFILE_ERROR)
+
+    settings = deepcopy(provider.settings)
+    provider_environment = settings.get("env")
+    if not isinstance(provider_environment, dict):
+        raise CcSwitchConfigError(_AGY_PROFILE_ERROR)
+
+    for key, value in provider_environment.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or "=" in key
+            or "\0" in key
+            or not isinstance(value, str)
+            or "\0" in value
+        ):
+            raise CcSwitchConfigError(_AGY_PROFILE_ERROR)
+
+    if any(
+        provider_environment.get(key, "").strip()
+        for key in _AGY_UNSUPPORTED_AUTH_ENV
+    ):
+        raise CcSwitchConfigError(_AGY_PROFILE_ERROR)
+
+    gemini_key = provider_environment.get("GEMINI_API_KEY", "").strip()
+    google_key = provider_environment.get("GOOGLE_API_KEY", "").strip()
+    if gemini_key and google_key and gemini_key != google_key:
+        raise CcSwitchConfigError(_AGY_PROFILE_ERROR)
+    api_key = gemini_key or google_key
+    if not api_key:
+        raise CcSwitchConfigError(_AGY_PROFILE_ERROR)
+
+    google_base_url = provider_environment.get("GOOGLE_GEMINI_BASE_URL", "").strip()
+    gemini_base_url = provider_environment.get("GEMINI_BASE_URL", "").strip()
+    if google_base_url and gemini_base_url and google_base_url != gemini_base_url:
+        raise CcSwitchConfigError(_AGY_PROFILE_ERROR)
+    base_url = google_base_url or gemini_base_url
+
+    default_model = _extract_agy_model(settings, provider_environment)
+
+    clean_environment = {
+        key: value
+        for key, value in provider_environment.items()
+        if not agy_connection_env(key)
+    }
+    clean_environment["GEMINI_API_KEY"] = api_key
+    if base_url:
+        clean_environment["GOOGLE_GEMINI_BASE_URL"] = base_url
+    return clean_environment, default_model
+
+
+@dataclass(frozen=True)
+class _PreparedAgyProfile:
+    temporary_directory: tempfile.TemporaryDirectory[str]
+    runtime: AgyProfileRuntime
+    shared_home: Path
+
+
+def _agy_shared_home() -> Path:
+    failed = False
+    home = AGY_DEFAULT_HOME
+    try:
+        if not os.path.lexists(home):
+            home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        failed = not home.is_dir()
+    except OSError:
+        failed = True
+    if failed:
+        raise CcSwitchConfigError("Agy config directory (~/.gemini) must be a directory")
+    return home
+
+
+def _prepare_agy_profile(provider: SelectedProvider) -> _PreparedAgyProfile:
+    temporary_directory: tempfile.TemporaryDirectory[str] | None = None
+    prepared: _PreparedAgyProfile | None = None
+    setup_error: BaseException | None = None
+
+    try:
+        provider_environment, default_model = _agy_profile_parts(provider)
+        shared_home = _agy_shared_home()
+
+        environment = os.environ.copy()
+        for key in tuple(environment):
+            if agy_connection_env(key):
+                environment.pop(key, None)
+        environment.update(provider_environment)
+
+        temporary_directory = tempfile.TemporaryDirectory(prefix=AGY_OVERLAY_PREFIX)
+        root = Path(temporary_directory.name)
+        root.chmod(0o700)
+        link_agy_shared_entries(root, shared_home)
+
+        cli_dir = root / AGY_CLI_SUBDIR_NAME
+        user_settings = deepcopy(provider.shared_settings or {})
+        _write_private_file(cli_dir / "settings.json", _json_document(user_settings))
+        settings_path = cli_dir / "provider-settings.json"
+        _write_private_file(settings_path, _json_document({"modelProvider": "gemini"}))
+
+        runtime = AgyProfileRuntime(
+            provider_id=provider.provider_id,
+            provider_name=provider.name,
+            settings_path=settings_path,
+            gemini_dir=root,
+            environment=environment,
+            default_model=default_model,
+        )
+        prepared = _PreparedAgyProfile(
+            temporary_directory=temporary_directory,
+            runtime=runtime,
+            shared_home=shared_home,
+        )
+    except BaseException as exc:
+        setup_error = exc
+
+    if setup_error is not None:
+        if temporary_directory is not None:
+            _cleanup_temporary_directory(temporary_directory)
+        if isinstance(setup_error, (KeyboardInterrupt, SystemExit)):
+            raise setup_error
+        if isinstance(setup_error, CcSwitchConfigError):
+            raise setup_error
+        if isinstance(setup_error, AgyOverlayError):
+            raise CcSwitchConfigError(str(setup_error))
+        raise CcSwitchConfigError("failed to materialize selected Agy profile")
+
+    assert prepared is not None
+    return prepared
+
+
+def _reclaim_agy_window(prepared: _PreparedAgyProfile) -> bool:
+    try:
+        reclaim_agy_overlay_entries(prepared.runtime.gemini_dir, prepared.shared_home)
+    except BaseException:
+        return False
+    return True
+
+
+@contextmanager
+def materialize_agy_profile(
+    provider: SelectedProvider,
+) -> Iterator[AgyProfileRuntime]:
+    """Run one Agy provider in its own --gemini_dir over shared ~/.gemini state."""
+    prepared = _prepare_agy_profile(provider)
+    body_failed = False
+    try:
+        yield prepared.runtime
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        reclaimed = _reclaim_agy_window(prepared)
+        cleanup_succeeded = _cleanup_temporary_directory(
+            prepared.temporary_directory
+        )
+        if not body_failed and not (reclaimed and cleanup_succeeded):
+            raise CcSwitchConfigError("failed to finalize selected Agy profile")
+
+
+@contextmanager
+def use_agy_profile(
+    selector: str,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> Iterator[AgyProfileRuntime]:
+    """Select one Agy provider while preserving shared ~/.gemini state."""
+    if os.name == "nt":
+        raise CcSwitchConfigError(
+            "--cc-switch-config is currently supported only on macOS/Linux"
+        )
+
+    provider = apply_agy_live_config(load_provider("agy", selector, db_path))
+    with _sigterm_as_system_exit():
+        with materialize_agy_profile(provider) as runtime:
             yield runtime
 
 
