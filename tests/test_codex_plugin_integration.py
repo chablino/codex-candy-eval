@@ -588,6 +588,9 @@ source = {json.dumps(str(self.marketplace))}
             "---\n\nStandalone fixture.\n",
             encoding="utf-8",
         )
+        # Codex 0.177 omits descriptions by default. The standalone skill
+        # name still distinguishes this entry from the plugin's demo:demo.
+        standalone_entry = "- demo: "
 
         def prompt_input(runtime):
             result = subprocess.run(
@@ -607,7 +610,7 @@ source = {json.dumps(str(self.marketplace))}
         }
         with mock.patch.dict(os.environ, environment):
             with use_codex_runtime(PROVIDER_ID, db_path=self.database) as runtime:
-                self.assertIn("Standalone skill exclusion fixture", prompt_input(runtime))
+                self.assertIn(standalone_entry, prompt_input(runtime))
 
             policy = self.shared_home / ".cc-switch-tui" / "local-skills.toml"
             policy.write_text(tomli_w.dumps({
@@ -617,7 +620,7 @@ source = {json.dumps(str(self.marketplace))}
             with use_codex_runtime(PROVIDER_ID, db_path=self.database) as runtime:
                 self._plugin_command(runtime, "add", PLUGIN_ID, "--json")
                 prompt = prompt_input(runtime)
-                self.assertNotIn("Standalone skill exclusion fixture", prompt)
+                self.assertNotIn(standalone_entry, prompt)
                 self.assertIn("demo:demo", prompt)
 
             with use_codex_runtime(PROVIDER_ID, db_path=self.database) as runtime:
@@ -625,12 +628,12 @@ source = {json.dumps(str(self.marketplace))}
                 config["plugins"][PLUGIN_ID]["enabled"] = False
                 runtime.config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
                 prompt = prompt_input(runtime)
-                self.assertNotIn("Standalone skill exclusion fixture", prompt)
+                self.assertNotIn(standalone_entry, prompt)
                 self.assertNotIn("demo:demo", prompt)
 
             with use_codex_runtime(PROVIDER_ID, db_path=self.database) as runtime:
                 prompt = prompt_input(runtime)
-                self.assertNotIn("Standalone skill exclusion fixture", prompt)
+                self.assertNotIn(standalone_entry, prompt)
                 self.assertNotIn("demo:demo", prompt)
                 self.assertTrue(standalone.exists())
 
