@@ -241,6 +241,79 @@ class StoreTests(unittest.TestCase):
 
         self.assertEqual(self.store.load_provider_plugins("provider-a"), {})
 
+    def test_profile_directory_is_deterministic_private_and_distinct_per_provider(self):
+        first = self.store.ensure_profile_directory("provider-a")
+        second = self.store.ensure_profile_directory("provider-b")
+
+        self.assertEqual(first, self.store.profile_directory("provider-a"))
+        self.assertNotEqual(first, second)
+        self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(first.parent.stat().st_mode), 0o700)
+
+    def test_sync_profile_changes_converges_overlapping_toggles_and_reversals(self):
+        baseline = {PLUGIN: True, OTHER: True}
+
+        # Window 1 disables PLUGIN, Window 2 disables OTHER, Window 1 exits first.
+        self.store.sync_profile_changes(
+            "provider-a",
+            baseline,
+            RuntimeSnapshot(baseline, BOTH),
+            RuntimeSnapshot({PLUGIN: False, OTHER: False}, BOTH),
+        )
+        self.assertEqual(
+            self.store.load_provider_plugins("provider-a"),
+            {PLUGIN: False, OTHER: False},
+        )
+
+        # Window 2 then re-enables OTHER back to baseline and exits.
+        self.store.sync_profile_changes(
+            "provider-a",
+            baseline,
+            RuntimeSnapshot({PLUGIN: False, OTHER: True}, BOTH),
+            RuntimeSnapshot({PLUGIN: False, OTHER: True}, BOTH),
+        )
+        self.assertEqual(
+            self.store.load_provider_plugins("provider-a"),
+            {PLUGIN: False},
+        )
+
+    def test_sync_profile_changes_ignores_unseen_plugins_installed_elsewhere(self):
+        baseline = {PLUGIN: True, OTHER: True}
+
+        # Window launched when only PLUGIN was installed; OTHER was installed later.
+        self.store.sync_profile_changes(
+            "provider-a",
+            baseline,
+            RuntimeSnapshot({PLUGIN: True}, frozenset({PLUGIN})),
+            RuntimeSnapshot({PLUGIN: True}, BOTH),
+        )
+
+        self.assertEqual(self.store.load_provider_plugins("provider-a"), {})
+        self.assertFalse(self.store._sidecar_path("provider-a").exists())
+
+    def test_sync_profile_changes_preserves_saved_disable_while_uninstalled(self):
+        baseline = {PLUGIN: True}
+        self.store.sync_profile_changes(
+            "provider-a",
+            baseline,
+            RuntimeSnapshot({PLUGIN: True}, frozenset({PLUGIN})),
+            RuntimeSnapshot({}, frozenset()),
+        )
+        self.assertEqual(
+            self.store.load_provider_plugins("provider-a"), {PLUGIN: False}
+        )
+
+        # Subsequent window while PLUGIN is still uninstalled does not erase disable.
+        self.store.sync_profile_changes(
+            "provider-a",
+            baseline,
+            RuntimeSnapshot({}, frozenset()),
+            RuntimeSnapshot({}, frozenset()),
+        )
+        self.assertEqual(
+            self.store.load_provider_plugins("provider-a"), {PLUGIN: False}
+        )
+
 
 class InstallPathRepairTests(unittest.TestCase):
     def setUp(self):
@@ -396,6 +469,41 @@ class InstallPathRepairTests(unittest.TestCase):
         self.assertEqual(self.installed.read_text("utf-8"), "{")
         self.assertEqual(real_known.read_text("utf-8"), before)
         self.assertTrue(os.path.islink(self.known))
+
+    def test_persistent_profile_paths_are_canonicalized_to_shared_home(self):
+        profile_a = self.shared / ".cc-switch-tui" / "profiles" / "aaa"
+        profile_b = self.shared / ".cc-switch-tui" / "profiles" / "bbb"
+        profile_a.mkdir(parents=True)
+        profile_b.mkdir(parents=True)
+        self.write_records(
+            str(profile_a / "plugins/cache/mkt/demo/1.0.0"),
+            str(profile_b / "plugins/marketplaces/mkt"),
+        )
+
+        # With active_overlay, only that profile's records are rewritten.
+        self.assertEqual(
+            repair_install_paths(
+                self.shared, self.temporary_root, active_overlay=profile_a
+            ),
+            1,
+        )
+        self.assertEqual(
+            self.recorded(),
+            (
+                str(self.cache),
+                "/elsewhere/kept",
+                str(profile_b / "plugins/marketplaces/mkt"),
+            ),
+        )
+
+        # At startup (active_overlay=None), remaining profile paths are also canonicalized.
+        self.assertEqual(
+            repair_install_paths(self.shared, self.temporary_root), 1
+        )
+        self.assertEqual(
+            self.recorded(),
+            (str(self.cache), "/elsewhere/kept", str(self.marketplace)),
+        )
 
 
 if __name__ == "__main__":

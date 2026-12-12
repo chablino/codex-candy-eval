@@ -8,6 +8,8 @@ from pathlib import Path
 from claude_overlay import (
     PRECREATED_DIRECTORIES,
     PRECREATED_FILES,
+    PROFILE_LOCAL_ENTRIES,
+    WINDOW_LOCK_NAME,
     ClaudeOverlayError,
     link_shared_entries,
     reclaim_overlay_entries,
@@ -90,6 +92,10 @@ class LinkTests(unittest.TestCase):
             (self.shared / name).write_text("x", "utf-8")
         (self.shared / ".cc-switch-tui").mkdir()
         (self.shared / ".claude.json.lock").mkdir()
+        (self.shared / "daemon").mkdir()
+        (self.shared / "jobs").mkdir()
+        (self.shared / "daemon.lock").write_text("123", "utf-8")
+        (self.shared / WINDOW_LOCK_NAME).write_text("", "utf-8")
 
         self.link()
 
@@ -102,9 +108,40 @@ class LinkTests(unittest.TestCase):
             "draft.tmp",
             ".cc-switch-tui",
             ".claude.json.lock",
+            "daemon",
+            "daemon.lock",
+            "jobs",
+            WINDOW_LOCK_NAME,
         ):
             with self.subTest(name=name):
                 self.assertFalse(os.path.lexists(self.overlay / name))
+
+    def test_relinking_persistent_profile_is_idempotent_and_cleans_stale_links(self):
+        (self.shared / "keybindings.json").write_text("{}", "utf-8")
+        (self.shared / "ephemeral.json").write_text("1", "utf-8")
+        self.link()
+
+        # Simulate local daemon/jobs dirs and a legacy daemon symlink cleanup.
+        (self.overlay / "daemon").mkdir()
+        (self.overlay / "jobs").mkdir()
+        (self.overlay / "daemon.lock").symlink_to(self.shared / "daemon.lock")
+        (self.shared / "ephemeral.json").unlink()
+        (self.shared / "later.json").write_text("2", "utf-8")
+
+        self.link()
+
+        self.assertTrue((self.overlay / "daemon").is_dir())
+        self.assertFalse((self.overlay / "daemon").is_symlink())
+        self.assertTrue((self.overlay / "jobs").is_dir())
+        self.assertFalse(os.path.lexists(self.overlay / "daemon.lock"))
+        self.assertFalse(os.path.lexists(self.overlay / "ephemeral.json"))
+        self.assertEqual(
+            os.readlink(self.overlay / "later.json"),
+            str(self.shared / "later.json"),
+        )
+        # Precreated dangling file links remain intact.
+        for name in PRECREATED_FILES:
+            self.assertTrue((self.overlay / name).is_symlink())
 
     def test_removing_overlay_keeps_shared_state(self):
         (self.shared / "projects").mkdir()
@@ -156,6 +193,11 @@ class ReclaimTests(unittest.TestCase):
         (self.overlay / ".claude.json.lock").mkdir()
         (self.overlay / ".claude.json.tmp.1.abc").write_text("t", "utf-8")
         (self.overlay / "history.jsonl").symlink_to(self.shared / "history.jsonl")
+        (self.overlay / "daemon").mkdir()
+        (self.overlay / "daemon" / "control.key").write_text("k", "utf-8")
+        (self.overlay / "jobs").mkdir()
+        (self.overlay / "daemon.lock").write_text("pid", "utf-8")
+        (self.overlay / WINDOW_LOCK_NAME).write_text("", "utf-8")
 
         reclaim_overlay_entries(self.overlay, self.shared)
 
@@ -168,10 +210,40 @@ class ReclaimTests(unittest.TestCase):
             ".claude.json.lock",
             ".claude.json.tmp.1.abc",
             "history.jsonl",
+            *PROFILE_LOCAL_ENTRIES,
+            WINDOW_LOCK_NAME,
         ):
             with self.subTest(name=name):
                 self.assertFalse(os.path.lexists(self.shared / name))
         self.assertTrue((self.overlay / "history.jsonl").is_symlink())
+        self.assertEqual(
+            (self.overlay / "daemon" / "control.key").read_text("utf-8"), "k"
+        )
+
+    def test_reclaim_with_relink_replaces_moved_and_conflicting_entries_with_links(self):
+        (self.overlay / "statsig").mkdir()
+        (self.overlay / "statsig" / "id").write_text("kept", "utf-8")
+        (self.shared / "conflict").mkdir()
+        (self.shared / "conflict" / "winner").write_text("shared", "utf-8")
+        (self.overlay / "conflict").mkdir()
+        (self.overlay / "conflict" / "winner").write_text("overlay", "utf-8")
+        (self.overlay / "daemon").mkdir()
+
+        reclaim_overlay_entries(self.overlay, self.shared, relink=True)
+
+        self.assertTrue((self.overlay / "statsig").is_symlink())
+        self.assertEqual(
+            os.readlink(self.overlay / "statsig"), str(self.shared / "statsig")
+        )
+        self.assertEqual(
+            (self.overlay / "statsig" / "id").read_text("utf-8"), "kept"
+        )
+        self.assertTrue((self.overlay / "conflict").is_symlink())
+        self.assertEqual(
+            (self.overlay / "conflict" / "winner").read_text("utf-8"), "shared"
+        )
+        self.assertFalse((self.overlay / "daemon").is_symlink())
+        self.assertFalse(os.path.lexists(self.shared / "daemon"))
 
 
 if __name__ == "__main__":

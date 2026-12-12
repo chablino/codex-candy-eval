@@ -16,6 +16,7 @@ from typing import Any
 
 
 STATE_DIRECTORY_NAME = ".cc-switch-tui"
+PROFILES_DIRECTORY_NAME = "profiles"
 OVERLAY_PREFIX = "codex-candy-eval-claude-"
 _INSTALL_RECORDS = (
     ("installed_plugins.json", "installPath"),
@@ -165,12 +166,23 @@ class ClaudePluginStateStore:
         self.shared_home = Path(shared_home)
         self.state_root = self.shared_home / STATE_DIRECTORY_NAME
         self.provider_directory = self.state_root / "provider-plugins"
+        self.profiles_directory = self.state_root / PROFILES_DIRECTORY_NAME
         self.lock_directory = self.state_root / "locks"
         self.lock_path = self.lock_directory / "state.lock"
 
     def _sidecar_path(self, provider_id: str) -> Path:
         digest = hashlib.sha256(provider_id.encode()).hexdigest()
         return self.provider_directory / f"{digest}.json"
+
+    def profile_directory(self, provider_id: str) -> Path:
+        digest = hashlib.sha256(provider_id.encode()).hexdigest()
+        return self.profiles_directory / digest
+
+    def ensure_profile_directory(self, provider_id: str) -> Path:
+        path = self.profile_directory(provider_id)
+        for directory in (self.state_root, self.profiles_directory, path):
+            _ensure_private_directory(directory)
+        return path
 
     @contextmanager
     def lock(self) -> Iterator[None]:
@@ -273,9 +285,12 @@ class ClaudePluginStateStore:
                 "failed to remove Claude plugin state"
             ) from None
 
+    def reset_provider_unlocked(self, provider_id: str) -> None:
+        self._remove_file(self._sidecar_path(provider_id))
+
     def reset_provider(self, provider_id: str) -> None:
         with self.lock():
-            self._remove_file(self._sidecar_path(provider_id))
+            self.reset_provider_unlocked(provider_id)
 
     def load_provider_plugins(self, provider_id: str) -> dict[str, bool]:
         path = self._sidecar_path(provider_id)
@@ -353,6 +368,93 @@ class ClaudePluginStateStore:
                 else:
                     self._remove_file(path)
 
+    def sync_profile_changes(
+        self,
+        provider_id: str,
+        baseline: Mapping[str, Any],
+        initial: RuntimeSnapshot,
+        final: RuntimeSnapshot,
+    ) -> None:
+        """Merge a shared persistent profile's live plugin switches into sidecars.
+
+        Concurrent windows of the same provider edit the same settings.json.
+        Comparing final switches against the latest saved effective view (over
+        plugins observed by this window) ensures toggles and reversals across
+        overlapping windows converge without touching unseen plugins.
+        """
+        baseline_view = enabled_view(baseline)
+        removed = (
+            initial.installed - final.installed
+            if initial.installed is not None and final.installed is not None
+            else frozenset()
+        )
+        observed = set(initial.plugins.keys()) | set(final.plugins.keys())
+        if initial.installed is not None:
+            observed.update(initial.installed)
+
+        with self.lock():
+            current_path = self._sidecar_path(provider_id)
+            if current_path.exists() or current_path.is_symlink():
+                stored_id, current_saved = self._read_sidecar(
+                    current_path, provider_id
+                )
+            else:
+                stored_id, current_saved = provider_id, {}
+            current_effective = enabled_view(
+                effective_plugins(baseline, current_saved)
+            )
+            changed = {
+                plugin_id
+                for plugin_id in observed
+                if final.plugins.get(plugin_id, False)
+                != current_effective.get(plugin_id, False)
+            }
+            if not changed and not removed:
+                return
+
+            paths = (
+                sorted(self.provider_directory.glob("*.json")) if removed else []
+            )
+            if current_path not in paths:
+                paths.append(current_path)
+
+            sidecars: dict[Path, tuple[str, dict[str, bool], dict[str, bool]]] = {}
+            for path in paths:
+                if path == current_path:
+                    sidecars[path] = (
+                        stored_id,
+                        dict(current_saved),
+                        dict(current_saved),
+                    )
+                elif path.exists() or path.is_symlink():
+                    other_id, plugins = self._read_sidecar(path, None)
+                    sidecars[path] = (other_id, dict(plugins), plugins)
+                else:
+                    sidecars[path] = (provider_id, {}, {})
+
+            for _, _, latest in sidecars.values():
+                for plugin_id in removed:
+                    if latest.get(plugin_id) is True:
+                        del latest[plugin_id]
+
+            latest = sidecars[current_path][2]
+            for plugin_id in changed:
+                desired = final.plugins.get(plugin_id, False)
+                if final.installed is not None and plugin_id not in final.installed:
+                    desired = False
+                if desired == baseline_view.get(plugin_id, False):
+                    latest.pop(plugin_id, None)
+                else:
+                    latest[plugin_id] = desired
+
+            for path, (sid, original, updated) in sidecars.items():
+                if updated == original:
+                    continue
+                if updated:
+                    self._write_sidecar(path, sid, updated)
+                else:
+                    self._remove_file(path)
+
 
 def _install_records(name: str, document: object) -> list[dict[str, Any]]:
     if not isinstance(document, dict):
@@ -416,24 +518,59 @@ def repair_install_paths(
     exist are rewritten when the shared copy exists, which recovers windows
     that never finalized. Unreadable records are left alone.
     """
-    roots = {str(temporary_root)}
+    temp_roots = {str(temporary_root)}
     try:
-        roots.add(str(temporary_root.resolve()))
+        temp_roots.add(str(temporary_root.resolve()))
     except (OSError, RuntimeError):
         pass
 
+    profiles_dir = shared_home / STATE_DIRECTORY_NAME / PROFILES_DIRECTORY_NAME
+    profile_roots = {str(profiles_dir)}
+    try:
+        profile_roots.add(str(profiles_dir.resolve()))
+    except (OSError, RuntimeError):
+        pass
+
+    active_prefixes: set[str] = set()
+    if active_overlay is not None:
+        active_prefixes.add(str(active_overlay).rstrip(os.sep) + os.sep)
+        try:
+            active_prefixes.add(
+                str(active_overlay.resolve()).rstrip(os.sep) + os.sep
+            )
+        except (OSError, RuntimeError):
+            pass
+
     def rewrite(value: str) -> str | None:
-        for root in roots:
+        if active_overlay is not None:
+            for prefix in active_prefixes:
+                if not value.startswith(prefix):
+                    continue
+                relative = value[len(prefix) :]
+                if not relative:
+                    return None
+                shared_path = shared_home / relative
+                return str(shared_path) if shared_path.exists() else None
+            return None
+
+        for root in profile_roots:
+            prefix = root.rstrip(os.sep) + os.sep
+            if not value.startswith(prefix):
+                continue
+            profile_name, _, relative = value[len(prefix) :].partition(os.sep)
+            if not profile_name or not relative:
+                return None
+            shared_path = shared_home / relative
+            return str(shared_path) if shared_path.exists() else None
+
+        for root in temp_roots:
             prefix = root.rstrip(os.sep) + os.sep
             if not value.startswith(prefix):
                 continue
             overlay_name, _, relative = value[len(prefix) :].partition(os.sep)
             if not overlay_name.startswith(OVERLAY_PREFIX) or not relative:
                 return None
-            if active_overlay is not None:
-                if overlay_name != active_overlay.name:
-                    return None
-            elif os.path.lexists(os.path.join(root, overlay_name)):
+            if os.path.lexists(os.path.join(root, overlay_name)):
                 return None
             shared_path = shared_home / relative
             return str(shared_path) if shared_path.exists() else None

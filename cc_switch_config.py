@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import tempfile
@@ -35,12 +36,14 @@ from agy_overlay import (
 )
 from claude_overlay import (
     GLOBAL_CONFIG_NAME,
+    WINDOW_LOCK_NAME,
     ClaudeOverlayError,
     link_shared_entries,
     reclaim_overlay_entries,
 )
 from claude_plugin_state import (
-    OVERLAY_PREFIX,
+    PROFILES_DIRECTORY_NAME,
+    STATE_DIRECTORY_NAME,
     ClaudePluginStateError,
     ClaudePluginStateStore,
     RuntimeSnapshot,
@@ -405,13 +408,35 @@ _CLAUDE_EFFORT_ENV_KEY = "CLAUDE_CODE_EFFORT_LEVEL"
 _CLAUDE_LAUNCH_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
+def _unwrap_claude_profile_home(
+    configured: str,
+) -> tuple[Path, Path | None]:
+    """Unwrap a nested launcher profile CLAUDE_CONFIG_DIR back to shared home."""
+    home = Path(configured).expanduser().absolute()
+    if (
+        home.parent.name == PROFILES_DIRECTORY_NAME
+        and home.parent.parent.name == STATE_DIRECTORY_NAME
+    ):
+        shared = home.parent.parent.parent
+        global_link = home / GLOBAL_CONFIG_NAME
+        global_config: Path | None = None
+        if global_link.is_symlink():
+            try:
+                global_config = Path(os.readlink(global_link))
+            except OSError:
+                global_config = None
+        return shared, global_config
+    return home, None
+
+
 def apply_claude_live_config(provider: SelectedProvider) -> SelectedProvider:
     """Use current shared settings plus only this provider's connection fields."""
     configured_home = os.environ.get("CLAUDE_CONFIG_DIR")
-    path = (
-        Path(configured_home).expanduser() / "settings.json"
-        if configured_home else CLAUDE_LIVE_SETTINGS_PATH
-    )
+    if configured_home:
+        shared_home, _ = _unwrap_claude_profile_home(configured_home)
+        path = shared_home / "settings.json"
+    else:
+        path = CLAUDE_LIVE_SETTINGS_PATH
     payload = ""
     failed = False
     try:
@@ -471,6 +496,32 @@ def _write_private_file(path: Path, content: str) -> None:
     finally:
         if descriptor >= 0:
             os.close(descriptor)
+
+
+def _write_private_file_atomic(path: Path, content: str) -> None:
+    descriptor = -1
+    temporary_path: Path | None = None
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+        )
+        temporary_path = Path(temporary_name)
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as output:
+            descriptor = -1
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except OSError:
+                pass
 
 
 def _collect_secrets(value: object) -> tuple[str, ...]:
@@ -638,27 +689,41 @@ _SECURE_STORAGE_ENV_KEY = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
 
 @dataclass(frozen=True)
 class _PreparedClaudeProfile:
-    temporary_directory: tempfile.TemporaryDirectory[str]
     runtime: ClaudeProfileRuntime
     shared_home: Path
     state_store: ClaudePluginStateStore
     baseline_plugins: dict[str, Any]
     initial_snapshot: RuntimeSnapshot
+    window_lock_fd: int
 
 
-def _claude_shared_home(configured: str | None) -> tuple[Path, Path]:
-    """Return the shared Claude home and the global config Claude pairs with it."""
+def _claude_shared_home(configured: str | None) -> tuple[Path, Path, str]:
+    """Return shared Claude home, paired global config, and keychain dir value."""
     failed = False
     home = global_config = Path()
+    secure_storage_dir = ""
     try:
         if configured:
-            home = Path(configured).expanduser().absolute()
-            global_config = home / GLOBAL_CONFIG_NAME
+            unwrapped_home, unwrapped_global = _unwrap_claude_profile_home(
+                configured
+            )
+            home = unwrapped_home
+            if unwrapped_global is not None:
+                global_config = unwrapped_global
+                secure_storage_dir = (
+                    ""
+                    if global_config == CLAUDE_DEFAULT_GLOBAL_CONFIG
+                    else str(home)
+                )
+            else:
+                global_config = home / GLOBAL_CONFIG_NAME
+                secure_storage_dir = configured
             failed = not home.is_dir()
         else:
             home = CLAUDE_DEFAULT_HOME
             global_config = CLAUDE_DEFAULT_GLOBAL_CONFIG
             home.mkdir(mode=0o700, exist_ok=True)
+            secure_storage_dir = ""
     except OSError:
         failed = True
     if failed:
@@ -666,11 +731,11 @@ def _claude_shared_home(configured: str | None) -> tuple[Path, Path]:
             "Claude config directory (CLAUDE_CONFIG_DIR or ~/.claude) "
             "must be a directory"
         )
-    return home, global_config
+    return home, global_config, secure_storage_dir
 
 
-def _read_window_plugins(settings_path: Path) -> dict[str, bool] | None:
-    """Read a window's plugin switches, or None when they cannot be trusted."""
+def _read_raw_window_plugins(settings_path: Path) -> dict[str, Any] | None:
+    """Read raw enabledPlugins values from a profile's settings.json."""
     try:
         document = json.loads(
             settings_path.read_text(encoding="utf-8"),
@@ -681,24 +746,79 @@ def _read_window_plugins(settings_path: Path) -> dict[str, bool] | None:
     plugins = (
         document.get("enabledPlugins", {}) if isinstance(document, dict) else None
     )
-    if not isinstance(plugins, dict):
+    if not isinstance(plugins, dict) or any(
+        not isinstance(plugin_id, str) for plugin_id in plugins
+    ):
+        return None
+    return dict(plugins)
+
+
+def _read_window_plugins(settings_path: Path) -> dict[str, bool] | None:
+    """Read a window's plugin switches, or None when they cannot be trusted."""
+    plugins = _read_raw_window_plugins(settings_path)
+    if plugins is None:
         return None
     return enabled_view(plugins)
+
+
+def _profile_has_background_state(profile_dir: Path) -> bool:
+    """Return True if this provider profile has a daemon lock or background jobs."""
+    if os.path.lexists(profile_dir / "daemon.lock"):
+        return True
+    jobs_dir = profile_dir / "jobs"
+    try:
+        if jobs_dir.is_dir() and not jobs_dir.is_symlink():
+            return any(jobs_dir.iterdir())
+    except OSError:
+        return True
+    return False
+
+
+def _open_window_lock(profile_dir: Path) -> tuple[int, bool]:
+    """Acquire a shared window lock on profile_dir and report if another window is active."""
+    import fcntl
+
+    lock_path = profile_dir / WINDOW_LOCK_NAME
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            has_other_window = False
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+        except BlockingIOError:
+            has_other_window = True
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor, has_other_window
+
+
+def _close_window_lock(descriptor: int) -> None:
+    import fcntl
+
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
 
 
 def _prepare_claude_profile(
     provider: SelectedProvider, *, reset_plugin_state: bool = False
 ) -> _PreparedClaudeProfile:
-    temporary_directory: tempfile.TemporaryDirectory[str] | None = None
     prepared: _PreparedClaudeProfile | None = None
     setup_error: BaseException | None = None
+    window_lock_fd = -1
+    profile_root: Path | None = None
+    created_profile = False
 
     try:
         profile_settings, provider_environment = _claude_profile_parts(provider)
         # provider_environment is profile_settings["env"], so the level leaves
         # both the settings file and the child environment.
         default_effort = _take_claude_default_effort(profile_settings)
-        # Plugin switches live in the window's own settings so /plugin can
+        # Plugin switches live in the profile's own settings so /plugin can
         # change them; flag settings would override every /plugin change.
         baseline_plugins = profile_settings.pop("enabledPlugins", {})
         if not isinstance(baseline_plugins, dict) or any(
@@ -715,7 +835,9 @@ def _prepare_claude_profile(
             )
 
         configured_home = os.environ.get("CLAUDE_CONFIG_DIR")
-        shared_home, global_config = _claude_shared_home(configured_home)
+        shared_home, global_config, secure_storage_dir = _claude_shared_home(
+            configured_home
+        )
         environment = os.environ.copy()
         for key in tuple(environment):
             if claude_connection_env(key):
@@ -724,72 +846,103 @@ def _prepare_claude_profile(
         if _SECURE_STORAGE_ENV_KEY not in environment:
             # Keep keychain entry names: Claude Code adds no suffix for an
             # empty value and otherwise hashes the configured directory.
-            environment[_SECURE_STORAGE_ENV_KEY] = configured_home or ""
+            environment[_SECURE_STORAGE_ENV_KEY] = secure_storage_dir
 
         state_store = ClaudePluginStateStore(shared_home)
-        if reset_plugin_state:
-            state_store.reset_provider(provider.provider_id)
-        effective = effective_plugins(
-            baseline_plugins,
-            state_store.load_provider_plugins(provider.provider_id),
-        )
-        try:
-            with state_store.lock():
-                repair_install_paths(shared_home, Path(tempfile.gettempdir()))
-        except ClaudePluginStateError:
-            pass  # Best effort: stale records only affect which plugins load.
-        installed = read_installed_plugins(shared_home / "plugins")
-        effective = installed_plugin_settings(effective, installed)
-
-        temporary_directory = tempfile.TemporaryDirectory(prefix=OVERLAY_PREFIX)
-        root = Path(temporary_directory.name)
-        root.chmod(0o700)
-        link_shared_entries(root, shared_home, global_config)
-        user_settings = deepcopy(provider.shared_settings or {})
-        user_settings.pop("mcpServers", None)
-        if default_effort is not None:
-            user_settings.get("env", {}).pop(_CLAUDE_EFFORT_ENV_KEY, None)
-        user_settings["enabledPlugins"] = effective
-        _write_private_file(root / "settings.json", _json_document(user_settings))
-        if provider.shared_settings is not None:
-            profile_settings = claude_provider_settings(profile_settings)
-        settings_path = root / "provider-settings.json"
-        _write_private_file(settings_path, _json_document(profile_settings))
-        # Claude Code ignores mcpServers in --settings files, so provider MCP
-        # servers travel in a separate file injected via --mcp-config.
-        mcp_config_path: Path | None = None
-        if mcp_servers:
-            mcp_config_path = root / "mcp.json"
-            _write_private_file(
-                mcp_config_path, _json_document({"mcpServers": mcp_servers})
+        profile_root = state_store.profile_directory(provider.provider_id)
+        with state_store.lock():
+            if reset_plugin_state:
+                state_store.reset_provider_unlocked(provider.provider_id)
+            effective = effective_plugins(
+                baseline_plugins,
+                state_store.load_provider_plugins(provider.provider_id),
             )
-        environment["CLAUDE_CONFIG_DIR"] = str(root)
-        runtime = ClaudeProfileRuntime(
-            provider_id=provider.provider_id,
-            provider_name=provider.name,
-            settings_path=settings_path,
-            config_home=root,
-            environment=environment,
-            default_effort=default_effort,
-            mcp_config_path=mcp_config_path,
-        )
-        prepared = _PreparedClaudeProfile(
-            temporary_directory=temporary_directory,
-            runtime=runtime,
-            shared_home=shared_home,
-            state_store=state_store,
-            baseline_plugins=baseline_plugins,
-            initial_snapshot=RuntimeSnapshot(
-                enabled_view(effective),
-                installed,
-            ),
-        )
+            try:
+                repair_install_paths(shared_home, Path(tempfile.gettempdir()))
+            except ClaudePluginStateError:
+                pass  # Best effort: stale records only affect which plugins load.
+            installed = read_installed_plugins(shared_home / "plugins")
+            effective = installed_plugin_settings(effective, installed)
+
+            created_profile = not os.path.lexists(profile_root)
+            root = state_store.ensure_profile_directory(provider.provider_id)
+            window_lock_fd, has_other_window = _open_window_lock(root)
+            link_shared_entries(root, shared_home, global_config)
+
+            user_settings = deepcopy(provider.shared_settings or {})
+            user_settings.pop("mcpServers", None)
+            if default_effort is not None:
+                user_settings.get("env", {}).pop(_CLAUDE_EFFORT_ENV_KEY, None)
+            window_plugins = effective
+            if has_other_window and not reset_plugin_state:
+                live_plugins = _read_raw_window_plugins(root / "settings.json")
+                if live_plugins is not None:
+                    window_plugins = installed_plugin_settings(
+                        live_plugins, installed
+                    )
+            user_settings["enabledPlugins"] = window_plugins
+            _write_private_file_atomic(
+                root / "settings.json", _json_document(user_settings)
+            )
+
+            if provider.shared_settings is not None:
+                profile_settings = claude_provider_settings(profile_settings)
+            settings_path = root / "provider-settings.json"
+            _write_private_file_atomic(
+                settings_path, _json_document(profile_settings)
+            )
+            # Claude Code ignores mcpServers in --settings files, so provider MCP
+            # servers travel in a separate file injected via --mcp-config.
+            mcp_path = root / "mcp.json"
+            mcp_config_path: Path | None = None
+            if mcp_servers:
+                mcp_config_path = mcp_path
+                _write_private_file_atomic(
+                    mcp_config_path, _json_document({"mcpServers": mcp_servers})
+                )
+            elif os.path.lexists(mcp_path):
+                if has_other_window or _profile_has_background_state(root):
+                    _write_private_file_atomic(
+                        mcp_path, _json_document({"mcpServers": {}})
+                    )
+                else:
+                    mcp_path.unlink(missing_ok=True)
+
+            environment["CLAUDE_CONFIG_DIR"] = str(root)
+            runtime = ClaudeProfileRuntime(
+                provider_id=provider.provider_id,
+                provider_name=provider.name,
+                settings_path=settings_path,
+                config_home=root,
+                environment=environment,
+                default_effort=default_effort,
+                mcp_config_path=mcp_config_path,
+            )
+            prepared = _PreparedClaudeProfile(
+                runtime=runtime,
+                shared_home=shared_home,
+                state_store=state_store,
+                baseline_plugins=baseline_plugins,
+                initial_snapshot=RuntimeSnapshot(
+                    enabled_view(window_plugins),
+                    installed,
+                ),
+                window_lock_fd=window_lock_fd,
+            )
     except BaseException as exc:
         setup_error = exc
 
     if setup_error is not None:
-        if temporary_directory is not None:
-            _cleanup_temporary_directory(temporary_directory)
+        if window_lock_fd >= 0:
+            try:
+                _close_window_lock(window_lock_fd)
+            except BaseException:
+                pass
+        if created_profile and profile_root is not None:
+            try:
+                shutil.rmtree(profile_root)
+            except BaseException:
+                pass
         if isinstance(setup_error, (KeyboardInterrupt, SystemExit)):
             raise setup_error
         if isinstance(setup_error, CcSwitchConfigError):
@@ -811,7 +964,7 @@ def _synchronize_claude_plugins(prepared: _PreparedClaudeProfile) -> None:
     )
     if final_plugins is None:
         raise CcSwitchConfigError("Claude plugin switches could not be read")
-    prepared.state_store.apply_runtime_changes(
+    prepared.state_store.sync_profile_changes(
         prepared.runtime.provider_id,
         prepared.baseline_plugins,
         prepared.initial_snapshot,
@@ -831,7 +984,16 @@ def _repair_claude_install_paths(prepared: _PreparedClaudeProfile) -> None:
 
 
 def _reclaim_claude_window(prepared: _PreparedClaudeProfile) -> None:
-    reclaim_overlay_entries(prepared.runtime.config_home, prepared.shared_home)
+    with prepared.state_store.lock():
+        reclaim_overlay_entries(
+            prepared.runtime.config_home,
+            prepared.shared_home,
+            relink=True,
+        )
+
+
+def _release_claude_window_lock(prepared: _PreparedClaudeProfile) -> None:
+    _close_window_lock(prepared.window_lock_fd)
 
 
 def _finalize_step(
@@ -849,7 +1011,7 @@ def _finalize_step(
 def materialize_claude_profile(
     provider: SelectedProvider, *, reset_plugin_state: bool = False
 ) -> Iterator[ClaudeProfileRuntime]:
-    """Run one Claude provider in its own config directory over shared state."""
+    """Run one Claude provider in its own persistent profile directory over shared state."""
     prepared = _prepare_claude_profile(
         provider, reset_plugin_state=reset_plugin_state
     )
@@ -865,12 +1027,10 @@ def materialize_claude_profile(
                 _finalize_step(_synchronize_claude_plugins, prepared),
                 _finalize_step(_repair_claude_install_paths, prepared),
                 _finalize_step(_reclaim_claude_window, prepared),
+                _finalize_step(_release_claude_window_lock, prepared),
             ]
         )
-        cleanup_succeeded = _cleanup_temporary_directory(
-            prepared.temporary_directory
-        )
-        if not body_failed and not (finalized and cleanup_succeeded):
+        if not body_failed and not finalized:
             raise CcSwitchConfigError(
                 "failed to finalize selected Claude profile"
             )

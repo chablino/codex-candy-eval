@@ -178,14 +178,13 @@ class MainTests(unittest.TestCase):
         run.assert_called_once_with(
             [
                 "/usr/local/bin/claude",
-                "--setting-sources",
-                "user,project,local",
                 "--settings",
                 str(self.settings_path),
                 *forwarded,
             ],
             env=self.environment,
         )
+        self.assertNotIn("--setting-sources", run.call_args.args[0])
         self.assertNotIn("provider-secret", run.call_args.args[0])
         manager.__enter__.assert_called_once_with()
         manager.__exit__.assert_called_once()
@@ -228,8 +227,6 @@ class MainTests(unittest.TestCase):
             command,
             [
                 "/usr/local/bin/claude",
-                "--setting-sources",
-                "user,project,local",
                 "--settings",
                 str(self.settings_path),
                 "--effort",
@@ -246,7 +243,7 @@ class MainTests(unittest.TestCase):
             with self.subTest(forwarded=forwarded):
                 command = self.launch(forwarded)
 
-                self.assertEqual(command[5:], forwarded)
+                self.assertEqual(command[3:], forwarded)
                 self.assertNotIn("max", command)
 
     def test_prefers_cometix_over_official_claude(self):
@@ -290,13 +287,12 @@ class MainTests(unittest.TestCase):
         run.assert_called_once_with(
             [
                 "/bin/claude",
-                "--setting-sources",
-                "user,project,local",
                 "--settings",
                 str(self.settings_path),
             ],
             env=self.environment,
         )
+        self.assertNotIn("--setting-sources", run.call_args.args[0])
 
     def test_reset_plugin_state_is_passed_to_the_profile(self):
         manager = self.runtime_context()

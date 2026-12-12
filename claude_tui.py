@@ -149,11 +149,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if runtime.mcp_config_path is not None
                 else []
             )
+            # Omit --setting-sources: Claude Code already defaults to
+            # user,project,local, and passing --setting-sources explicitly
+            # marks the session as fork-restricted and breaks /fork.
             process = subprocess.run(
                 [
                     executable,
-                    "--setting-sources",
-                    "user,project,local",
                     "--settings",
                     str(runtime.settings_path),
                     *mcp_arguments,

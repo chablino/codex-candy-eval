@@ -752,12 +752,40 @@ class ClaudeProfileRuntimeTests(unittest.TestCase):
         self.root = Path(self.temporary_directory.name)
         self.claude_home = self.root / "claude-home"
         self.claude_home.mkdir()
+        self.global_config = self.root / ".claude.json"
+        for patcher in (
+            mock.patch.object(
+                cc_switch_config, "CLAUDE_DEFAULT_HOME", self.claude_home
+            ),
+            mock.patch.object(
+                cc_switch_config,
+                "CLAUDE_DEFAULT_GLOBAL_CONFIG",
+                self.global_config,
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.provider = SelectedProvider(
             "claude-id",
             "claude",
             "anyrouter",
             deepcopy(CLAUDE_PROFILE_SETTINGS),
         )
+
+    def _window_lock_is_free(self, profile_dir: Path) -> bool:
+        import fcntl
+
+        lock_path = profile_dir / ".window.lock"
+        descriptor = os.open(lock_path, os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                return True
+            except BlockingIOError:
+                return False
+        finally:
+            os.close(descriptor)
 
     def test_profile_writes_complete_settings_and_preserves_shared_state(self):
         shared_settings = self.claude_home / "settings.json"
@@ -830,7 +858,10 @@ class ClaudeProfileRuntimeTests(unittest.TestCase):
                     self.provider.settings, CLAUDE_PROFILE_SETTINGS
                 )
 
-            self.assertFalse(settings_path.parent.exists())
+            # Persistent profile stays intact after exit for /fork background
+            # workers, while the window lock is released.
+            self.assertTrue(settings_path.is_file())
+            self.assertTrue(self._window_lock_is_free(settings_path.parent))
             self.assertEqual(dict(os.environ), parent_environment)
 
         self.assertEqual(
@@ -854,7 +885,8 @@ class ClaudeProfileRuntimeTests(unittest.TestCase):
                 {"mcpServers": {"dbx": {"command": "/test/dbx-mcp", "args": ["--serve"]}}},
             )
 
-        self.assertFalse(mcp_path.parent.exists())
+        self.assertTrue(mcp_path.is_file())
+        self.assertTrue(self._window_lock_is_free(mcp_path.parent))
 
     def test_profile_without_mcp_servers_has_no_mcp_config(self):
         with cc_switch_config.materialize_claude_profile(self.provider) as runtime:
@@ -1123,7 +1155,7 @@ class ClaudeProfileRuntimeTests(unittest.TestCase):
                 provider_settings,
             )
 
-    def test_concurrent_profiles_are_unique_and_cleanup_independently(self):
+    def test_concurrent_profiles_are_unique_per_provider_and_reused_for_same_provider(self):
         second_provider = SelectedProvider(
             "second",
             "claude",
@@ -1133,16 +1165,23 @@ class ClaudeProfileRuntimeTests(unittest.TestCase):
 
         with cc_switch_config.materialize_claude_profile(self.provider) as first:
             first_path = first.settings_path
+            self.assertFalse(self._window_lock_is_free(first.config_home))
             with cc_switch_config.materialize_claude_profile(
                 second_provider
             ) as second:
                 second_path = second.settings_path
                 self.assertNotEqual(first_path, second_path)
-            self.assertFalse(second_path.parent.exists())
-            self.assertTrue(first_path.exists())
-        self.assertFalse(first_path.parent.exists())
+                self.assertFalse(self._window_lock_is_free(second.config_home))
+            self.assertTrue(second_path.is_file())
+            self.assertTrue(self._window_lock_is_free(second_path.parent))
+            self.assertFalse(self._window_lock_is_free(first_path.parent))
+        self.assertTrue(first_path.is_file())
+        self.assertTrue(self._window_lock_is_free(first_path.parent))
 
-    def test_profile_is_cleaned_when_body_raises(self):
+        with cc_switch_config.materialize_claude_profile(self.provider) as third:
+            self.assertEqual(third.config_home, first_path.parent)
+
+    def test_profile_releases_window_lock_when_body_raises(self):
         settings_path = None
 
         with self.assertRaisesRegex(RuntimeError, "body failure"):
@@ -1153,7 +1192,8 @@ class ClaudeProfileRuntimeTests(unittest.TestCase):
                 raise RuntimeError("body failure")
 
         self.assertIsNotNone(settings_path)
-        self.assertFalse(settings_path.parent.exists())
+        self.assertTrue(settings_path.parent.is_dir())
+        self.assertTrue(self._window_lock_is_free(settings_path.parent))
 
     def test_partial_directory_is_removed_after_sanitized_setup_failure(self):
         created_root = None
@@ -1166,7 +1206,7 @@ class ClaudeProfileRuntimeTests(unittest.TestCase):
 
         with mock.patch.object(
             cc_switch_config,
-            "_write_private_file",
+            "_write_private_file_atomic",
             side_effect=fail_after_write,
         ):
             with self.assertRaises(CcSwitchConfigError) as raised:
@@ -1179,47 +1219,62 @@ class ClaudeProfileRuntimeTests(unittest.TestCase):
         self.assertIsNone(raised.exception.__cause__)
         self.assertIsNone(raised.exception.__context__)
 
-    def test_cleanup_only_failure_is_sanitized_without_exception_chain(self):
-        real_cleanup = cc_switch_config.tempfile.TemporaryDirectory.cleanup
-
-        def fail_after_cleanup(directory):
-            real_cleanup(directory)
-            raise OSError("claude-cleanup-secret")
+    def test_existing_profile_is_preserved_when_a_later_launch_fails(self):
+        with cc_switch_config.materialize_claude_profile(self.provider) as runtime:
+            profile_dir = runtime.config_home
+            (profile_dir / "jobs").mkdir()
+            (profile_dir / "jobs" / "forked").write_text("alive", "utf-8")
 
         with mock.patch.object(
-            cc_switch_config.tempfile.TemporaryDirectory,
-            "cleanup",
-            autospec=True,
-            side_effect=fail_after_cleanup,
+            cc_switch_config,
+            "_write_private_file_atomic",
+            side_effect=OSError("later-setup-secret"),
         ):
             with self.assertRaises(CcSwitchConfigError) as raised:
                 with cc_switch_config.materialize_claude_profile(self.provider):
                     pass
 
+        self.assertNotIn("later-setup-secret", str(raised.exception))
+        self.assertEqual(
+            (profile_dir / "jobs" / "forked").read_text("utf-8"), "alive"
+        )
+        self.assertTrue(self._window_lock_is_free(profile_dir))
+
+    def test_cleanup_only_failure_is_sanitized_without_exception_chain(self):
+        with mock.patch.object(
+            cc_switch_config,
+            "_reclaim_claude_window",
+            side_effect=OSError("claude-cleanup-secret"),
+        ):
+            with self.assertRaises(CcSwitchConfigError) as raised:
+                with cc_switch_config.materialize_claude_profile(
+                    self.provider
+                ) as runtime:
+                    profile_dir = runtime.config_home
+
         self.assertNotIn("claude-cleanup-secret", str(raised.exception))
         self.assertIsNone(raised.exception.__cause__)
         self.assertIsNone(raised.exception.__context__)
+        self.assertTrue(self._window_lock_is_free(profile_dir))
 
     def test_body_exception_wins_when_claude_cleanup_also_fails(self):
         body_error = KeyboardInterrupt("body interrupt")
-        real_cleanup = cc_switch_config.tempfile.TemporaryDirectory.cleanup
-
-        def fail_after_cleanup(directory):
-            real_cleanup(directory)
-            raise OSError("cleanup failure")
 
         with mock.patch.object(
-            cc_switch_config.tempfile.TemporaryDirectory,
-            "cleanup",
-            autospec=True,
-            side_effect=fail_after_cleanup,
-        ) as cleanup:
+            cc_switch_config,
+            "_reclaim_claude_window",
+            side_effect=OSError("cleanup failure"),
+        ) as reclaim:
             with self.assertRaises(KeyboardInterrupt) as raised:
-                with cc_switch_config.materialize_claude_profile(self.provider):
+                with cc_switch_config.materialize_claude_profile(
+                    self.provider
+                ) as runtime:
+                    profile_dir = runtime.config_home
                     raise body_error
 
         self.assertIs(raised.exception, body_error)
-        cleanup.assert_called_once()
+        reclaim.assert_called_once()
+        self.assertTrue(self._window_lock_is_free(profile_dir))
 
     def test_use_claude_profile_installs_sigterm_before_materialization(self):
         previous = object()
@@ -1276,7 +1331,8 @@ class ClaudeProfileRuntimeTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
         self.assertIsNotNone(settings_path)
-        self.assertFalse(settings_path.parent.exists())
+        self.assertTrue(settings_path.parent.is_dir())
+        self.assertTrue(self._window_lock_is_free(settings_path.parent))
         self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
         load.assert_called_once_with(
             "claude", "anyrouter", self.root / "cc-switch.db"
@@ -1427,7 +1483,7 @@ class ClaudeProfilePluginTests(unittest.TestCase):
                 str(self.shared),
             )
 
-        self.assertFalse(home.exists())
+        self.assertTrue(home.is_dir())
         self.assertTrue((self.shared / "projects").is_dir())
         self.assertEqual(
             (self.shared / "settings.json").read_text("utf-8"),
@@ -1596,12 +1652,154 @@ class ClaudeProfilePluginTests(unittest.TestCase):
 
     def test_state_created_in_window_is_kept_in_shared_home(self):
         with cc_switch_config.materialize_claude_profile(self.provider) as runtime:
-            (runtime.config_home / "statsig").mkdir()
-            (runtime.config_home / "statsig" / "id").write_text("kept", "utf-8")
+            profile_dir = runtime.config_home
+            (profile_dir / "statsig").mkdir()
+            (profile_dir / "statsig" / "id").write_text("kept", "utf-8")
 
         self.assertEqual(
             (self.shared / "statsig" / "id").read_text("utf-8"), "kept"
         )
+        self.assertTrue((profile_dir / "statsig").is_symlink())
+        self.assertEqual(
+            os.readlink(profile_dir / "statsig"), str(self.shared / "statsig")
+        )
+
+    def test_same_provider_concurrent_windows_preserve_and_converge_plugin_switches(self):
+        # First window disables example@marketplace before second window opens.
+        with cc_switch_config.materialize_claude_profile(self.provider) as first:
+            first_settings = first.config_home / "settings.json"
+            first_settings.write_text(
+                json.dumps(
+                    {
+                        "enabledPlugins": {
+                            "example@marketplace": False,
+                            "new@marketplace": True,
+                        }
+                    }
+                ),
+                "utf-8",
+            )
+            with cc_switch_config.materialize_claude_profile(
+                self.provider
+            ) as second:
+                self.assertEqual(second.config_home, first.config_home)
+                # Second window preserves first window's unsynced /plugin edits.
+                self.assertEqual(
+                    self.window(second)["enabledPlugins"],
+                    {"example@marketplace": False, "new@marketplace": True},
+                )
+                # Second window disables new@marketplace.
+                first_settings.write_text(
+                    json.dumps(
+                        {
+                            "enabledPlugins": {
+                                "example@marketplace": False,
+                                "new@marketplace": False,
+                            }
+                        }
+                    ),
+                    "utf-8",
+                )
+                # Simulate first window finishing before second window reverses new@marketplace.
+                # Re-opening another nested check is equivalent: leave second window open,
+                # flip new@marketplace back to False (baseline) inside second window.
+            self.assertEqual(
+                self.store.load_provider_plugins("claude-id"),
+                {"example@marketplace": False},
+            )
+            # First window flips example@marketplace back to True before exiting.
+            first_settings.write_text(
+                json.dumps({"enabledPlugins": {"example@marketplace": True}}),
+                "utf-8",
+            )
+
+        self.assertEqual(self.store.load_provider_plugins("claude-id"), {})
+
+    def test_daemon_and_jobs_stay_isolated_per_provider_across_exit(self):
+        (self.shared / "daemon").mkdir()
+        (self.shared / "daemon" / "control.key").write_text("shared-key", "utf-8")
+        (self.shared / "jobs").mkdir()
+        (self.shared / "jobs" / "pins.json").write_text("{}", "utf-8")
+
+        with cc_switch_config.materialize_claude_profile(self.provider) as runtime:
+            profile_dir = runtime.config_home
+            self.assertFalse(os.path.lexists(profile_dir / "daemon"))
+            self.assertFalse(os.path.lexists(profile_dir / "jobs"))
+            (profile_dir / "daemon").mkdir(mode=0o700)
+            (profile_dir / "daemon" / "control.key").write_text("profile-key", "utf-8")
+            (profile_dir / "daemon.lock").write_text("99999", "utf-8")
+            (profile_dir / "jobs").mkdir(mode=0o700)
+            (profile_dir / "jobs" / "fork1").mkdir()
+
+        self.assertEqual(
+            (profile_dir / "daemon" / "control.key").read_text("utf-8"),
+            "profile-key",
+        )
+        self.assertTrue((profile_dir / "jobs" / "fork1").is_dir())
+        self.assertEqual(
+            (self.shared / "daemon" / "control.key").read_text("utf-8"),
+            "shared-key",
+        )
+        self.assertFalse((self.shared / "jobs" / "fork1").exists())
+
+    def test_clearing_mcp_keeps_empty_config_while_background_state_exists(self):
+        with_mcp = SelectedProvider(
+            "claude-id",
+            "claude",
+            "anyrouter",
+            {
+                **deepcopy(CLAUDE_PROFILE_SETTINGS),
+                "mcpServers": {"dbx": {"command": "/test/dbx-mcp"}},
+            },
+        )
+        with cc_switch_config.materialize_claude_profile(with_mcp) as runtime:
+            profile_dir = runtime.config_home
+            mcp_path = runtime.mcp_config_path
+            self.assertTrue(mcp_path.is_file())
+            (profile_dir / "daemon.lock").write_text("12345", "utf-8")
+
+        # Clearing MCP while daemon.lock exists writes an empty object instead of unlinking.
+        with cc_switch_config.materialize_claude_profile(self.provider) as runtime:
+            self.assertIsNone(runtime.mcp_config_path)
+            self.assertTrue(mcp_path.is_file())
+            self.assertEqual(
+                json.loads(mcp_path.read_text("utf-8")), {"mcpServers": {}}
+            )
+
+        # Once background state is gone, next launch removes stale mcp.json.
+        (profile_dir / "daemon.lock").unlink()
+        with cc_switch_config.materialize_claude_profile(self.provider) as runtime:
+            self.assertIsNone(runtime.mcp_config_path)
+            self.assertFalse(mcp_path.exists())
+
+    def test_nested_profile_config_dir_unwraps_to_shared_home(self):
+        (self.shared / "settings.json").write_text(
+            json.dumps({"env": {"SHARED_FLAG": "from-shared"}}), "utf-8"
+        )
+        with cc_switch_config.materialize_claude_profile(self.provider) as outer:
+            nested_env = {
+                "CLAUDE_CONFIG_DIR": str(outer.config_home),
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR": outer.environment[
+                    "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+                ],
+            }
+            with mock.patch.dict(os.environ, nested_env, clear=True):
+                loaded = cc_switch_config.apply_claude_live_config(self.provider)
+                self.assertEqual(
+                    loaded.shared_settings["env"]["SHARED_FLAG"], "from-shared"
+                )
+                other = SelectedProvider(
+                    "other-id", "claude", "other", deepcopy(CLAUDE_PROFILE_SETTINGS)
+                )
+                with cc_switch_config.materialize_claude_profile(other) as inner:
+                    self.assertEqual(
+                        inner.config_home.parent,
+                        self.shared / ".cc-switch-tui" / "profiles",
+                    )
+                    self.assertEqual(
+                        os.readlink(inner.config_home / "projects"),
+                        str(self.shared / "projects"),
+                    )
 
     def test_use_claude_profile_passes_reset_through(self):
         calls = []

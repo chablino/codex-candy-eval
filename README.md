@@ -334,31 +334,36 @@ Claude Code 还把这个环境变量当作整个会话的强制值，设置后 `
 中导出的 `CLAUDE_CODE_EFFORT_LEVEL` 不会被改动，仍会锁定整个会话。selector 评测也按同样
 规则处理：未传 `-r` 时使用这个值，传了 `-r` 则以 `-r` 为准，不会再被它悄悄覆盖。
 
-启动器只查找 `app_type=claude` 的 provider。每个窗口都有自己的临时 `CLAUDE_CONFIG_DIR`。
-除启动器生成的 settings 外，其中所有条目都以符号链接指向共享 Claude 目录（父进程的
-`CLAUDE_CONFIG_DIR`，未设置时为 `~/.claude`）；`.claude.json` 指向 Claude Code 平时使用的
-全局配置（未设置 `CLAUDE_CONFIG_DIR` 时为 `~/.claude.json`）。sessions、history、projects、
-插件缓存、用户级 skills/agents/commands 和 `CLAUDE.md` 仍跨 provider 共享，所以配置 B
-可以继续配置 A 创建的会话。CC Switch App 当前选择、已经运行的 Claude 窗口和共享
-`settings.json` 都不会被修改。会话中新建、且共享目录里还没有的状态，会在退出时移回
-共享目录。子进程设置了 `CLAUDE_SECURESTORAGE_CONFIG_DIR`，钥匙串中的凭证条目名与直接
-运行 Claude Code 时相同。
+启动器只查找 `app_type=claude` 的 provider。每个 provider 在共享 Claude 目录下拥有固定路径的私有
+profile 目录（`.cc-switch-tui/profiles/<sha256(provider_id)>/`，权限 `0700`）作为该 provider 的
+`CLAUDE_CONFIG_DIR`。除启动器生成的 settings 文件与该 provider 独占的 `daemon/`、`daemon.lock`、
+`jobs/` 外，其余条目均以符号链接指向共享 Claude 目录（父进程的 `CLAUDE_CONFIG_DIR`，未设置时为
+`~/.claude`）；`.claude.json` 指向 Claude Code 平时使用的全局配置（未设置 `CLAUDE_CONFIG_DIR`
+时为 `~/.claude.json`）。sessions、history、projects、插件缓存、用户级 skills/agents/commands
+和 `CLAUDE.md` 仍跨 provider 共享，所以配置 B 可以继续配置 A 创建的会话（包括 `/fork` 产生的对话
+记录）。CC Switch App 当前选择、已经运行的 Claude 窗口和共享 `settings.json` 都不会被修改。会话中
+新建、且共享目录里还没有的状态，会在退出时移回共享目录并在 profile 目录原位补建软链。子进程设置了
+`CLAUDE_SECURESTORAGE_CONFIG_DIR`，钥匙串中的凭证条目名与直接运行 Claude Code 时相同。
 
-共享设置复制进本窗口的 `settings.json`，插件开关再叠加该 provider 保存的选择。所选
-provider 的连接配置写入 `provider-settings.json`，通过 `--settings` 加载。启动命令固定
-使用 `--setting-sources user,project,local`，共享设置仍在 user 层，项目和 local settings
-照常覆盖用户设置；更高优先级的 `--settings` 确保所选 provider 的地址、凭证、模型映射和
-headers 生效。两份临时文件权限为 `0600`，目录为 `0700`；凭证不会进入命令行或公开错误。
-正常退出、异常、Ctrl-C 或 SIGTERM 后清理临时目录，保留共享状态。
+共享设置复制进该 provider profile 的 `settings.json`（原子替换），插件开关再叠加该 provider
+保存的选择；同 provider 多个并发窗口打开时，后开窗口会保留当前活跃窗口尚未同步的插件开关。所选
+provider 的连接配置写入 `provider-settings.json`（原子替换），通过 `--settings` 加载。启动命令不
+显式传入 `--setting-sources`，让 Claude Code 按默认的 `user,project,local` 加载全部来源，同时避
+免触发 Claude Code `/fork` 的受限启动参数拦截；项目和 local settings 照常覆盖用户设置，更高优先
+级的 `--settings` 确保所选 provider 的地址、凭证、模型映射和 headers 生效。由于每个 provider 的
+profile 目录与 `daemon/`、`jobs/` 固定且退出后保留，`/fork` 派发给后台 daemon 的会话在父窗口退出
+后也能继续运行与重连，同一 provider 的多个窗口也可以共享并管理彼此的后台任务。profile 内配置文件权
+限为 `0600`，目录为 `0700`；凭证不会进入命令行、日志、插件状态文件或公开错误。正常退出、异常、
+Ctrl-C 或 SIGTERM 后会同步插件状态、规范化插件安装路径、回收新状态并释放窗口锁。
 
 交互启动器支持包含非空 `ANTHROPIC_BASE_URL`，且仅包含
 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_API_KEY` 二者之一的 CC Switch 中转站配置。
-`Claude Official` 等依赖 OAuth/keychain 的配置不在支持范围内。启动器自身需要占用
+`Claude Official` 等依赖 OAuth/keychain 的配置不在支持范围内。启动器自身需要管理
 `--settings`、`--setting-sources` 和 `--mcp-config`，所以不允许在转发参数中再次指定它们；
 `--continue`、`--resume`、`--model`、`--effort` 和权限模式等其他 Claude 参数可正常传递。
 
 provider 配置顶层的 `mcpServers`（JSON，与 `claude mcp add` 写入的格式相同）按
-provider 隔离并在任意目录生效：启动器把它单独写入临时 `mcp.json`（`0600`），通过
+provider 隔离并在任意目录生效：启动器把它单独写入该 provider profile 下的 `mcp.json`（`0600`），通过
 `--mcp-config` 注入。Claude Code 会忽略 `--settings` 文件中的 `mcpServers`，所以不能
 像其他设置一样走 settings 文件；`--mcp-config` 是可变参数，命令行中一律使用
 `--mcp-config=<路径>` 的等号形式。已启动的窗口使用启动时的配置，增删 MCP 后需要重启
@@ -420,11 +425,11 @@ python3 claude_tui.py --cc-switch-config ultrarouter --reset-plugin-state
 provider 启用覆盖。安装记录损坏或无法读取时，启动器会报错而不猜测插件状态。
 
 窗口中修改的其他用户级设置（例如 `/theme`、`/statusline` 或 `/model` 的默认值）只对当前
-窗口有效，退出后丢弃。用户级 skills、agents、commands 和 `CLAUDE.md` 与直接运行 Claude
-Code 时一样加载。
+窗口有效，没有其他同 provider 活跃窗口时会在下次启动时按共享 `settings.json` 重置。用户级
+skills、agents、commands 和 `CLAUDE.md` 与直接运行 Claude Code 时一样加载。
 
-Claude Code 修改 `.claude.json` 时使用的锁文件位于各窗口自己的临时目录，所以多个启动器
-窗口之间、以及它们与直接运行的 Claude Code 之间，不再共用这把锁。几个窗口在同一瞬间写入
+Claude Code 修改 `.claude.json` 时使用的锁文件位于各 provider 自己的 profile 目录，所以不同
+provider 启动器窗口之间、以及它们与直接运行的 Claude Code 之间，不再共用这把锁。几个窗口在同一瞬间写入
 时，后写入者可能覆盖先写入者刚做的改动，例如项目信任状态或统计字段。
 
 ### 临时启动其他 Antigravity CLI（agy）配置

@@ -112,8 +112,6 @@ class ClaudePluginCliIntegrationTests(unittest.TestCase):
     def _window_claude(self, runtime, *arguments):
         return self._claude(
             runtime.environment,
-            "--setting-sources",
-            "user,project,local",
             "--settings",
             str(runtime.settings_path),
             *arguments,
@@ -191,6 +189,27 @@ class ClaudePluginCliIntegrationTests(unittest.TestCase):
                 self.assertFalse(self._enabled(runtime))
         self.assertEqual(shared_path.read_bytes(), shared_before)
 
+    def test_profile_persists_with_isolated_daemon_and_shared_projects(self):
+        (self.shared_home / "daemon").mkdir(exist_ok=True)
+        (self.shared_home / "jobs").mkdir(exist_ok=True)
+
+        with materialize_claude_profile(self.provider) as runtime:
+            profile_dir = runtime.config_home
+            self.assertTrue(self._enabled(runtime))
+            self.assertFalse(os.path.lexists(profile_dir / "daemon"))
+            self.assertFalse(os.path.lexists(profile_dir / "jobs"))
+            self.assertEqual(
+                os.readlink(profile_dir / "projects"),
+                str(self.shared_home / "projects"),
+            )
+
+        # Persistent profile stays intact after exit so /fork workers can run.
+        self.assertTrue(profile_dir.is_dir())
+        self.assertTrue((profile_dir / "provider-settings.json").is_file())
+        with materialize_claude_profile(self.provider) as second:
+            self.assertEqual(second.config_home, profile_dir)
+            self.assertTrue(self._enabled(second))
+
     def test_uninstall_needs_no_manual_cleanup_in_other_provider(self):
         shared_path = self.shared_home / "settings.json"
         shared_before = shared_path.read_bytes()
@@ -223,6 +242,27 @@ class ClaudePluginCliIntegrationTests(unittest.TestCase):
                     )["enabledPlugins"])
                     self.assertIsNone(self._enabled(runtime))
         self.assertEqual(shared_path.read_bytes(), shared_before)
+
+    def test_profile_persists_with_isolated_daemon_and_shared_projects(self):
+        (self.shared_home / "daemon").mkdir(exist_ok=True)
+        (self.shared_home / "jobs").mkdir(exist_ok=True)
+
+        with materialize_claude_profile(self.provider) as runtime:
+            profile_dir = runtime.config_home
+            self.assertTrue(self._enabled(runtime))
+            self.assertFalse(os.path.lexists(profile_dir / "daemon"))
+            self.assertFalse(os.path.lexists(profile_dir / "jobs"))
+            self.assertEqual(
+                os.readlink(profile_dir / "projects"),
+                str(self.shared_home / "projects"),
+            )
+
+        # Persistent profile stays intact after exit so /fork workers can run.
+        self.assertTrue(profile_dir.is_dir())
+        self.assertTrue((profile_dir / "provider-settings.json").is_file())
+        with materialize_claude_profile(self.provider) as second:
+            self.assertEqual(second.config_home, profile_dir)
+            self.assertTrue(self._enabled(second))
         self.assertEqual(self.store.load_provider_plugins("disabled-provider"),
                          {PLUGIN_ID: False})
 
@@ -247,6 +287,27 @@ class ClaudePluginCliIntegrationTests(unittest.TestCase):
                 )["enabledPlugins"])
                 self.assertIsNone(self._enabled(runtime))
         self.assertEqual(shared_path.read_bytes(), shared_before)
+
+    def test_profile_persists_with_isolated_daemon_and_shared_projects(self):
+        (self.shared_home / "daemon").mkdir(exist_ok=True)
+        (self.shared_home / "jobs").mkdir(exist_ok=True)
+
+        with materialize_claude_profile(self.provider) as runtime:
+            profile_dir = runtime.config_home
+            self.assertTrue(self._enabled(runtime))
+            self.assertFalse(os.path.lexists(profile_dir / "daemon"))
+            self.assertFalse(os.path.lexists(profile_dir / "jobs"))
+            self.assertEqual(
+                os.readlink(profile_dir / "projects"),
+                str(self.shared_home / "projects"),
+            )
+
+        # Persistent profile stays intact after exit so /fork workers can run.
+        self.assertTrue(profile_dir.is_dir())
+        self.assertTrue((profile_dir / "provider-settings.json").is_file())
+        with materialize_claude_profile(self.provider) as second:
+            self.assertEqual(second.config_home, profile_dir)
+            self.assertTrue(self._enabled(second))
 
 
 if __name__ == "__main__":
