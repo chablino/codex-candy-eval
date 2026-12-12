@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import stat
 import tomllib
 import unittest
 from copy import deepcopy
@@ -267,6 +268,52 @@ class LiveConfigTests(unittest.TestCase):
             self.assertEqual(runtime.environment["OPENAI_API_KEY"], "codex-test-secret")
         self.assertEqual(self.codex_path.read_bytes(), original)
         self.assertEqual(self.db.path.read_bytes(), original_db)
+
+    def test_codex_model_catalog_is_private_to_selected_provider_and_window(self):
+        levels = ["low", "medium", "high", "xhigh", "max"]
+        row = deepcopy(CODEX_SETTINGS)
+        row["modelCatalog"] = {"models": [
+            {"model": "gpt-test"},
+            {"model": "gpt-6.3-astra", "reasoningLevels": levels,
+             "defaultReasoningLevel": "xhigh", "contextWindow": 272000},
+        ]}
+        self.codex(row)
+        other = deepcopy(CODEX_SETTINGS)
+        other["modelCatalog"] = {"models": [
+            {"model": "gpt-6.3-astra", "reasoningLevels": ["none", "high"]},
+        ]}
+        self.db.insert("other-id", "codex", "other", other)
+        shared_catalog = self.codex_home / "cc-switch-model-catalog.json"
+        shared_catalog.write_text("unrelated live catalog")
+        self.codex_path.write_text(tomli_w.dumps({"model_catalog_json": str(shared_catalog)}))
+        before = self.codex_path.read_bytes(), self.db.path.read_bytes()
+
+        with use_codex_runtime("selected", db_path=self.db.path) as first:
+            config = tomllib.loads(first.config_path.read_text())
+            self.assertEqual(config["model"], "gpt-test")
+            path = Path(config["model_catalog_json"])
+            self.assertEqual(path.parent, first.home)
+            self.assertFalse(path.is_symlink())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            original = path.read_text()
+            self.assertNotIn("codex-test-secret", original)
+            models = json.loads(original)["models"]
+            self.assertEqual([m["slug"] for m in models], ["gpt-test", "gpt-6.3-astra"])
+            astra = models[1]
+            self.assertEqual([m["effort"] for m in astra["supported_reasoning_levels"]], levels)
+            self.assertEqual(astra["default_reasoning_level"], "xhigh")
+            self.assertEqual(astra["context_window"], 272000)
+            with use_codex_runtime("other", db_path=self.db.path) as second:
+                second_path = Path(tomllib.loads(second.config_path.read_text())["model_catalog_json"])
+                self.assertEqual(second_path.parent, second.home)
+                model, = json.loads(second_path.read_text())["models"]
+                self.assertEqual([m["effort"] for m in model["supported_reasoning_levels"]],
+                                 ["none", "high"])
+            self.assertFalse(second_path.exists())
+            self.assertEqual(path.read_text(), original)
+        self.assertFalse(path.exists())
+        self.assertEqual(shared_catalog.read_text(), "unrelated live catalog")
+        self.assertEqual((self.codex_path.read_bytes(), self.db.path.read_bytes()), before)
 
     def test_codex_global_mcp_edits_apply_to_next_launch_without_edit_mcp(self):
         self.codex(flag=False)

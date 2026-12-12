@@ -58,6 +58,18 @@ provider；普通启动不会读取或改变 App 当前选中的 provider，也�
 数据库中旧 `common_config_codex` 和 `commonConfigEnabled` 已不再读取，供应商行中遗留的
 插件、权限等旧全局字段也不再参与启动。
 
+如果所选 provider 在 CC Switch 中配置了模型列表（`modelCatalog.models`），交互启动器
+会在本次临时 `CODEX_HOME` 中生成独立的 `cc-switch-model-catalog.json`，并将
+`model_catalog_json` 指向它。`/model` 按该 provider 的顺序展示模型，选中有多档思考
+强度的模型后可以继续选档。模型的可选档位和默认档位分别来自 `reasoningLevels` 和
+`defaultReasoningLevel`，启动时的 `model` 和 `model_reasoning_effort` 仍取自 provider 的
+TOML，命令行参数可覆盖。修改 CC Switch 中的模型列表后，重新启动窗口即可生效。
+
+启动器通过本机 `codex debug models --bundled` 读取内置模型的工具和提示词。未匹配的模型
+或无法读取内置目录时使用通用 Responses 模板，并保留配置的档位。没有有效模型列表时，
+保留 provider 自己指定的 `model_catalog_json`，未指定时由 Codex 自行获取模型列表。
+不同窗口不会共用 CC Switch 当前写入全局目录的模型列表。
+
 项目 `codex_plugin_defaults.toml` 只提供已安装插件的兜底开关；共享 `config.toml` 的显式
 插件设置覆盖它，最后叠加该 provider 保存的 `/plugins` 开关。每次启动重新读取共享文件。
 

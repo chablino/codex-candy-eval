@@ -38,6 +38,7 @@ from codex_plugin_state import (
     scan_plugin_inventory,
 )
 from codex_local_skills import apply_local_skill_policy
+from codex_model_catalog import build_model_catalog
 from provider_settings import codex_settings
 
 
@@ -744,6 +745,20 @@ def _prepare_codex_runtime(
             final_document, shared_home
         )
         final_document.pop("sqlite_home", None)
+
+        temporary_directory = tempfile.TemporaryDirectory(prefix=_RUNTIME_HOME_PREFIX)
+        runtime_home = Path(temporary_directory.name)
+        runtime_home.chmod(0o700)
+        # CC Switch stores the model list alongside the TOML, not inside it.
+        # Generate it before linking shared state or writing any credentials.
+        catalog = build_model_catalog(
+            provider.settings.get("modelCatalog"), final_document, runtime_home
+        )
+        if catalog is not None:
+            catalog_path = runtime_home / "cc-switch-model-catalog.json"
+            _write_private_file(catalog_path, json.dumps(catalog, ensure_ascii=False) + "\n")
+            final_document["model_catalog_json"] = str(catalog_path)
+
         rendered = tomli_w.dumps(final_document)
         rendered_auth = json.dumps(auth_document, separators=(",", ":")) + "\n"
         serialized_document = tomllib.loads(rendered)
@@ -751,11 +766,6 @@ def _prepare_codex_runtime(
             raise CcSwitchConfigError("selected Codex configuration is invalid")
         _repair_launcher_rollout_paths(shared_sqlite_home, shared_home)
 
-        temporary_directory = tempfile.TemporaryDirectory(
-            prefix="codex-candy-eval-codex-"
-        )
-        runtime_home = Path(temporary_directory.name)
-        runtime_home.chmod(0o700)
         for name in _MATERIALIZED_DIRECTORY_ALLOWLIST:
             _materialize_shared_tree(runtime_home / name, targets[name])
         _link_shared_targets(runtime_home, targets)
