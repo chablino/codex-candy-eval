@@ -455,7 +455,7 @@ enabled = true
                         "SELECT rollout_path FROM threads WHERE id = ?",
                         (thread_id,),
                     ).fetchone()[0]
-                self.assertEqual(active_path, str(runtime_rollout.resolve()))
+                self.assertEqual(active_path, str(runtime_rollout))
 
         with closing(sqlite3.connect(database)) as connection:
             restored_path = connection.execute(
@@ -501,7 +501,7 @@ enabled = true
                     )
                 self.assertEqual(
                     paths[custom_id],
-                    str((runtime.home / "sessions" / custom_relative).resolve()),
+                    str(runtime.home / "sessions" / custom_relative),
                 )
                 self.assertEqual(paths[hlool_id], str(hlool_rollout.resolve()))
 
@@ -538,7 +538,7 @@ enabled = true
         with mock.patch.dict(os.environ, self.environment(), clear=True):
             with materialize_codex_runtime(self.provider) as first:
                 first.activate_thread_rollout(thread_id)
-                active_path = str((first.home / "sessions" / relative).resolve())
+                active_path = str(first.home / "sessions" / relative)
                 self.assertEqual(indexed_path(), active_path)
 
                 with materialize_codex_runtime(self.provider):
@@ -690,7 +690,7 @@ enabled = true
                                     (thread_id,),
                                 ).fetchone()[0]
                             self.assertEqual(
-                                active, str((runtime.home / directory / relative).resolve())
+                                active, str(runtime.home / directory / relative)
                             )
 
                     with closing(sqlite3.connect(database)) as connection:
@@ -699,6 +699,29 @@ enabled = true
                             (thread_id,),
                         ).fetchone()[0]
                     self.assertEqual(restored, str(rollout.resolve()))
+
+    def test_active_rollout_keeps_lexical_codex_home_path(self):
+        thread_id = "01a00000-0000-7000-8000-000000000031"
+        relative = Path("2026/12/09") / f"rollout-2026-12-09T10-00-00-{thread_id}.jsonl"
+        rollout = self.write_rollout(relative, thread_id)
+
+        with mock.patch.dict(os.environ, self.environment(), clear=True):
+            with materialize_codex_runtime(self.provider) as runtime:
+                runtime_alias = self.root / "runtime-alias"
+                runtime_alias.symlink_to(runtime.home, target_is_directory=True)
+                target = codex_runtime._runtime_rollout_path(
+                    thread_id,
+                    str(rollout),
+                    runtime_alias,
+                    self.shared_home,
+                )
+                resolved_target = target.resolve()
+
+        self.assertEqual(
+            target,
+            runtime_alias / "sessions" / relative,
+        )
+        self.assertNotEqual(str(target), str(resolved_target))
 
     def test_new_segmented_rollout_survives_keyboard_interrupt(self):
         thread_id = "01a0e6b4-0823-7832-98fc-e413e48fcf92"

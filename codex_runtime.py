@@ -418,7 +418,12 @@ def _runtime_rollout_path(
                 or first_event["payload"].get("id") != thread_id
             ):
                 continue
-            return resolved_target
+            # Keep the CODEX_HOME spelling supplied to the child process.
+            # On macOS, tempfile may return /var/... while resolve() returns
+            # /private/var/.... Codex validates rollout paths lexically against
+            # CODEX_HOME, so returning resolved_target makes an otherwise
+            # in-home rollout fail fork validation.
+            return target
         except (
             json.JSONDecodeError,
             OSError,
