@@ -198,6 +198,28 @@ class MainTests(unittest.TestCase):
         self.assertIn("missing@test", stderr.getvalue())
         manager.__exit__.assert_called_once()
 
+    def test_session_picker_forwards_feature_override_only_when_requested(self):
+        for command in ("resume", "fork"):
+            for flags in (["--disable", "untrusted_as_tool_output"], []):
+                forwarded = [*flags, command]
+                with self.subTest(args=forwarded), mock.patch.object(
+                    codex_tui.shutil, "which", return_value="/bin/codex"
+                ), mock.patch.object(
+                    codex_tui, "use_codex_runtime", return_value=self.runtime_context()
+                ), mock.patch.object(
+                    codex_tui.subprocess, "Popen", return_value=self.process()
+                ) as popen, contextlib.redirect_stderr(io.StringIO()):
+                    result = codex_tui.main(
+                        ["--cc-switch-config", "jianzhile", "--", *forwarded]
+                    )
+                    self.assertEqual(result, 0)
+                    popen.assert_called_once_with(
+                        ["/bin/codex", *forwarded], env=self.environment
+                    )
+                    self.runtime.activate_provider_rollouts.assert_called_once_with()
+                    self.runtime.activate_provider_rollouts.reset_mock()
+                    self.runtime.activate_thread_rollout.assert_not_called()
+
     def test_reset_flag_is_passed_only_to_runtime(self):
         manager = self.runtime_context()
         process = self.process()

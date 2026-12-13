@@ -17,7 +17,14 @@ from codex_runtime import use_codex_runtime
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            "To disable untrusted_as_tool_output for one launch, append "
+            "'-- --disable untrusted_as_tool_output resume' or replace "
+            "'resume' with 'fork'. Omit the session ID to open the picker."
+        ),
+    )
     parser.add_argument(
         "--cc-switch-config",
         required=True,

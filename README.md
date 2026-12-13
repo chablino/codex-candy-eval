@@ -41,6 +41,17 @@ python3 codex_tui.py --cc-switch-config jianzhile
 python3 codex_tui.py --cc-switch-config jianzhile -- resume
 ```
 
+如果恢复或分叉会话时遇到兼容性问题，可以尝试仅在本次启动时关闭
+`untrusted_as_tool_output`。下面两条命令都会打开会话列表，无需提前填写会话 ID。
+
+```bash
+python3 codex_tui.py --cc-switch-config jianzhile -- --disable untrusted_as_tool_output resume
+python3 codex_tui.py --cc-switch-config jianzhile -- --disable untrusted_as_tool_output fork
+```
+
+启动器不会记录需要特殊处理的会话 ID，也不会修改全局配置。下次省略
+`--disable untrusted_as_tool_output` 即可沿用原有设置。
+
 也可以在任意目录按 session ID 恢复，并为这次启动指定模型：
 
 ```bash
